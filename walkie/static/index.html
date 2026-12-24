@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Walkie" />
+  <meta name="theme-color" content="#050811" />
+  <title>Home Walkie-Talkie</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" href="/icons/icon-192.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="bg-ambient" aria-hidden="true"></div>
+
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/>
+            <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/>
+            <circle cx="12" cy="12" r="2" fill="currentColor"/>
+            <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/>
+            <path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="title-row">
+            <span class="led" id="connLed" title="Connection status"></span>
+            <h1 id="roomTitle">Home Walkie-Talkie</h1>
+          </div>
+          <div class="subline">
+            <span id="connStatus">Connecting…</span>
+            <span class="sep">•</span>
+            <span id="deviceLabel">Device</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btnAudioEnable" class="pill pill-warn" type="button" title="Tap to unlock automatic audio playback">
+          🔇 Tap for Audio
+        </button>
+        <button id="btnToggleLog" class="pill" type="button" title="Open Transmission Log &amp; Chat">
+          💬 Log <span id="unreadBadge" class="unread-badge hidden">0</span>
+        </button>
+        <button id="btnWakeLock" class="pill" type="button" title="Keep screen awake while open">
+          ☀️ Screen: Normal
+        </button>
+        <button id="btnLanInfo" class="icon-btn" type="button" title="iPhone URL &amp; Setup" aria-label="iPhone Setup">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2" width="12" height="20" rx="3"/>
+            <path d="M11 18h2"/>
+          </svg>
+        </button>
+        <button id="btnSettings" class="icon-btn" type="button" title="Settings" aria-label="Settings">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Presence strip -->
+    <div class="presence-bar" id="presenceBar">
+      <span class="presence-label">ACTIVE NODES</span>
+      <div id="onlineList" class="online-chips">
+        <span class="chip muted">Connecting…</span>
+      </div>
+    </div>
+
+    <!-- Real-time audio unlock prompt (auto-hides once browser allows autoplay) -->
+    <button id="audioUnlockBar" class="audio-unlock-bar" type="button">
+      🔊 Tap here once to enable automatic real-time voice playback
+    </button>
+    <audio id="autoPlayAudio" preload="none" playsinline class="hidden"></audio>
+
+    <!-- Main workspace (starts in clean Walkie-Talkie mode; Transmission Log opens on demand) -->
+    <main class="main-grid log-closed" id="mainGrid">
+      <!-- Walkie-Talkie Radio Deck -->
+      <section class="radio-panel" aria-label="Walkie-Talkie Controls">
+        <div class="speaker-mesh" aria-hidden="true"></div>
+
+        <!-- OLED Readout -->
+        <div class="oled-screen">
+          <div class="oled-meta">
+            <span>CH 01 • LAN 16kHz</span>
+            <div class="eq-bars" aria-hidden="true">
+              <span></span><span></span><span></span><span></span><span></span>
+            </div>
+          </div>
+          <div class="channel-banner" id="channelBanner">
+            <span class="channel-dot" id="channelDot"></span>
+            <span id="channelStateText">Channel Clear — Ready</span>
+          </div>
+        </div>
+
+        <!-- Mode Selector -->
+        <div class="mode-switch" role="tablist" aria-label="Voice mode">
+          <button id="modeLiveBtn" class="mode-btn active" type="button" data-mode="live">
+            <span class="mode-title">Live Stream</span>
+            <small>Real-time PTT</small>
+          </button>
+          <button id="modeClipBtn" class="mode-btn" type="button" data-mode="clip">
+            <span class="mode-title">Voice Clip</span>
+            <small>Send on Release</small>
+          </button>
+        </div>
+
+        <!-- Tactile PTT Actuator -->
+        <div class="ptt-stage">
+          <div class="ptt-orbit" aria-hidden="true"></div>
+          <div class="vu-ring" id="vuRing">
+            <button id="pttBtn" class="ptt-btn" type="button" aria-label="Hold to Talk">
+              <span class="ptt-core-ring" aria-hidden="true"></span>
+              <span class="ptt-icon" id="pttIcon">📡</span>
+              <span class="ptt-label" id="pttLabel">HOLD LIVE PTT</span>
+              <span class="ptt-hint" id="pttHint">Hold touch or Spacebar</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Radio Switches -->
+        <div class="radio-toggles">
+          <label class="switch-chip">
+            <input type="checkbox" id="chkAutoPlay" checked />
+            <span class="switch-track"></span>
+            <span>Auto-play clips</span>
+          </label>
+          <label class="switch-chip">
+            <input type="checkbox" id="chkRadioBeeps" checked />
+            <span class="switch-track"></span>
+            <span>Roger beeps</span>
+          </label>
+        </div>
+      </section>
+
+      <!-- Chat / Voice Timeline + In-House Text Composer -->
+      <section class="feed-panel" id="feedPanel" aria-label="Messages and Voice History">
+        <div class="feed-header">
+          <div>
+            <span class="feed-title">TRANSMISSION LOG</span>
+            <span class="feed-sub">Encrypted Local Wi-Fi</span>
+          </div>
+          <button id="btnCloseLog" class="icon-btn icon-btn-sm" type="button" title="Hide Log" aria-label="Close Transmission Log">✕</button>
+        </div>
+
+        <div class="timeline" id="timeline">
+          <div class="empty-state" id="emptyState">
+            <div class="empty-orb" aria-hidden="true">📡</div>
+            <p>Channel open. Hold <strong>PTT</strong> to talk live or send an instant message below.</p>
+          </div>
+        </div>
+
+        <div class="quick-phrases" id="quickPhrases"></div>
+
+        <form id="textForm" class="composer" autocomplete="off">
+          <div class="composer-row">
+            <input
+              id="textInput"
+              type="text"
+              placeholder="Send in-house message…"
+              maxlength="500"
+            />
+            <button id="sendWifiBtn" class="btn btn-primary btn-send" type="submit">
+              <span>Send</span>
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="22" y1="2" x2="11" y2="13"/>
+                <polygon points="22 2 15 22 11 13 2 9 22 2"/>
+              </svg>
+            </button>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <!-- One-Tap Live Audio Gate (auto-hides if browser allows autoplay) -->
+  <div id="audioGateModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="audioGateTitle">
+    <div class="modal-card audio-gate-card">
+      <div class="gate-medallion" aria-hidden="true">📻</div>
+      <h2 id="audioGateTitle">Turn On Real-Time Audio</h2>
+      <p class="muted">
+        Browsers mute incoming live sound until you tap once. Enable audio so walkie-talkie transmissions play automatically in real time.
+      </p>
+      <div class="gate-actions">
+        <button id="btnGateEnableAudio" class="btn btn-primary btn-lg" type="button">
+          🔊 Enable Live Real-Time Audio
+        </button>
+        <button id="btnGateDismiss" class="btn btn-outline" type="button">
+          Stay muted for now
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PIN Auth Modal -->
+  <div id="pinModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+    <div class="modal-card">
+      <div class="gate-medallion" aria-hidden="true">🔐</div>
+      <h2 id="pinTitle">Enter Room PIN</h2>
+      <p class="muted">This home walkie-talkie channel is protected by a PIN.</p>
+      <form id="pinForm">
+        <input id="pinInput" type="password" inputmode="numeric" placeholder="Enter PIN" required />
+        <p id="pinError" class="error-text hidden"></p>
+        <div class="modal-actions">
+          <button class="btn btn-primary btn-lg" type="submit">Unlock Channel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- iPhone / LAN Setup Modal -->
+  <div id="lanModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="lanTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="lanTitle">Connect Your iPhone</h2>
+        <button class="icon-btn close-modal" data-close="lanModal" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="tailscaleSection" class="hidden">
+          <p class="muted">
+            <strong>Tailscale (Works Anywhere — No Certificate Setup Needed):</strong>
+          </p>
+          <div id="tailscaleAppLinks" class="url-list"></div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
+        </div>
+        <p class="muted">
+          1. On your iPhone (same Wi-Fi), open the <strong>HTTP Setup URL</strong> in Safari once to install &amp; trust the local HTTPS certificate:
+        </p>
+        <div id="httpSetupLinks" class="url-list"></div>
+        <p class="muted">
+          2. Then open the <strong>HTTPS Walkie-Talkie URL</strong> and tap <em>Share → Add to Home Screen</em>:
+        </p>
+        <div id="httpsAppLinks" class="url-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="settingsTitle">Settings</h2>
+        <button class="icon-btn close-modal" data-close="settingsModal" type="button">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body settings-form">
+        <div class="field-grid">
+          <label>
+            <span>Your Device Name</span>
+            <input id="setDeviceName" type="text" maxlength="40" placeholder="e.g. iPhone or Ubuntu Laptop" />
+          </label>
+          <label>
+            <span>Room Name</span>
+            <input id="setRoomName" type="text" maxlength="50" />
+          </label>
+        </div>
+
+        <div class="field-grid">
+          <label>
+            <span>Room PIN (leave blank to keep current)</span>
+            <input id="setPinCode" type="password" placeholder="Optional PIN" />
+          </label>
+          <label class="checkbox-row">
+            <input id="setClearPin" type="checkbox" />
+            <span>Remove Room PIN</span>
+          </label>
+        </div>
+
+        <div class="checkbox-stack">
+          <label class="checkbox-row">
+            <input id="setSaveLive" type="checkbox" />
+            <span>Save live PTT transmissions into replayable history</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="setLaptopSpeaker" type="checkbox" />
+            <span>Play incoming voice on Ubuntu laptop speakers directly</span>
+          </label>
+          <label class="checkbox-row">
+            <input id="setLaptopNotify" type="checkbox" />
+            <span>Show Ubuntu desktop notifications (notify-send)</span>
+          </label>
+        </div>
+
+        <div class="modal-actions split">
+          <div>
+            <button id="btnClearHistory" class="btn btn-danger" type="button">Clear History</button>
+          </div>
+          <button class="btn btn-primary" type="submit">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

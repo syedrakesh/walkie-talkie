@@ -1,0 +1,300 @@
+"""End-to-end Tornado HTTP + HTTPS + WebSocket integration tests."""
+
+from __future__ import annotations
+
+import json
+import ssl
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import tornado.testing
+import tornado.websocket
+
+from walkie.certs import ensure_tls_certificates
+from walkie.config import AppConfig
+from walkie.desktop import LaptopAudioBridge
+from walkie.icons import ensure_pwa_icons
+from walkie.server import WalkieHub, build_ssl_context, create_applications
+from walkie.sms import SmsGateway, SmsResult
+from walkie.storage import MessageStore, pcm16_to_wav_bytes
+
+
+class WalkieServerIntegrationTests(tornado.testing.AsyncTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+        self.config = AppConfig(
+            data_dir=str(self.root / "data"),
+            room_name="Test Home Radio",
+            pin_code="2468",
+            laptop_notify=False,
+            laptop_speaker=False,
+            auto_sms_fallback=True,
+            sms_provider="webhook",
+            sms_webhook_url="https://sms.invalid/hook",
+            sms_default_to="+15550199",
+        )
+        self.config.ensure_dirs()
+        self.icons_dir = self.config.data_path / "icons"
+        ensure_pwa_icons(self.icons_dir)
+
+        server_crt, server_key, ca_crt = ensure_tls_certificates(self.config.certs_path)
+        self.ca_crt = ca_crt
+        self.store = MessageStore(self.config.db_path, self.config.audio_path)
+        self.sms_gw = SmsGateway(self.config)
+        self.hub = WalkieHub(
+            config=self.config,
+            store=self.store,
+            sms_gateway=self.sms_gw,
+            audio_bridge=LaptopAudioBridge(),
+            ca_cert_path=ca_crt,
+            static_dir=Path(__file__).resolve().parent.parent / "walkie" / "static",
+            icons_dir=self.icons_dir,
+        )
+
+        http_app, https_app = create_applications(self.hub)
+        http_sock, self.http_port = tornado.testing.bind_unused_port()
+        https_sock, self.https_port = tornado.testing.bind_unused_port()
+
+        self.config.http_port = self.http_port
+        self.config.https_port = self.https_port
+
+        self.http_server = tornado.httpserver.HTTPServer(http_app)
+        self.http_server.add_sockets([http_sock])
+
+        ssl_ctx = build_ssl_context(server_crt, server_key)
+        self.https_server = tornado.httpserver.HTTPServer(https_app, ssl_options=ssl_ctx)
+        self.https_server.add_sockets([https_sock])
+
+        self.client_ssl = ssl.create_default_context(cafile=str(self.ca_crt))
+
+    def tearDown(self) -> None:
+        self.http_server.stop()
+        self.https_server.stop()
+        self.tmp.cleanup()
+        super().tearDown()
+
+    async def _connect_ws(self, client_id: str, name: str, pin: str = "2468"):
+        url = f"wss://localhost:{self.https_port}/ws?client_id={client_id}&name={name}&device=test&pin={pin}"
+        req = tornado.httpclient.HTTPRequest(url, ssl_options=self.client_ssl)
+        conn = await tornado.websocket.websocket_connect(req)
+        welcome_raw = await conn.read_message()
+        welcome = json.loads(welcome_raw)
+        return conn, welcome
+
+    @tornado.testing.gen_test
+    async def test_http_onboarding_and_https_static_assets(self) -> None:
+        async with httpx.AsyncClient() as client:
+            r_setup = await client.get(f"http://127.0.0.1:{self.http_port}/")
+            self.assertEqual(r_setup.status_code, 200)
+            self.assertIn("Install iPhone Profile", r_setup.text)
+
+            r_cer = await client.get(f"http://127.0.0.1:{self.http_port}/ca.cer")
+            self.assertEqual(r_cer.status_code, 200)
+            self.assertGreater(len(r_cer.content), 200)
+
+            r_mc = await client.get(f"http://127.0.0.1:{self.http_port}/ca.mobileconfig")
+            self.assertEqual(r_mc.status_code, 200)
+            self.assertIn(b"com.apple.security.root", r_mc.content)
+
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            r_idx = await client.get(f"https://localhost:{self.https_port}/")
+            self.assertEqual(r_idx.status_code, 200)
+            self.assertIn("HOLD LIVE PTT", r_idx.text)
+
+            r_man = await client.get(f"https://localhost:{self.https_port}/manifest.webmanifest")
+            self.assertEqual(r_man.status_code, 200)
+            self.assertEqual(r_man.json()["name"], "Test Home Radio")
+
+            r_icon = await client.get(f"https://localhost:{self.https_port}/icons/icon-192.png")
+            self.assertEqual(r_icon.status_code, 200)
+            self.assertTrue(r_icon.content.startswith(b"\x89PNG"))
+
+    @tornado.testing.gen_test
+    async def test_pin_auth_text_sms_fallback_and_wav_clip(self) -> None:
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            # Unauthenticated request rejected
+            r_unauth = await client.get(f"https://localhost:{self.https_port}/api/messages")
+            self.assertEqual(r_unauth.status_code, 401)
+
+            # Wrong PIN rejected
+            r_bad = await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"pin": "0000"},
+            )
+            self.assertEqual(r_bad.status_code, 403)
+
+            # Correct PIN sets session cookie
+            r_ok = await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"pin": "2468"},
+            )
+            self.assertEqual(r_ok.status_code, 200)
+
+            # Send text while NO peer is online -> Auto-SMS fallback fires!
+            with patch.object(
+                self.sms_gw,
+                "send_sms",
+                return_value=SmsResult(status="sent", detail="Mock SMS sent"),
+            ) as mock_sms:
+                r_txt = await client.post(
+                    f"https://localhost:{self.https_port}/api/send-text",
+                    json={
+                        "sender_id": "ubuntu-1",
+                        "sender_name": "Ubuntu",
+                        "text": "Are you home?",
+                        "send_sms": "auto",
+                    },
+                )
+            self.assertEqual(r_txt.status_code, 200)
+            self.assertEqual(mock_sms.call_count, 1)
+            self.assertEqual(r_txt.json()["message"]["sms_status"], "sent")
+
+            # Connect iPhone peer on WS -> Auto-SMS should NOT fire on Wi-Fi text
+            ws_iphone, welcome = await self._connect_ws("iphone-1", "iPhone")
+            self.assertEqual(welcome["type"], "welcome")
+
+            with patch.object(
+                self.sms_gw,
+                "send_sms",
+                return_value=SmsResult(status="sent", detail="Should not run"),
+            ) as mock_sms_online:
+                r_wifi = await client.post(
+                    f"https://localhost:{self.https_port}/api/send-text",
+                    json={
+                        "sender_id": "ubuntu-1",
+                        "sender_name": "Ubuntu",
+                        "text": "Lunch ready",
+                        "send_sms": "auto",
+                    },
+                )
+            self.assertEqual(r_wifi.status_code, 200)
+            self.assertEqual(mock_sms_online.call_count, 0)
+            self.assertEqual(r_wifi.json()["message"]["sms_status"], "none")
+
+            # iPhone WS receives the broadcast
+            ev = json.loads(await ws_iphone.read_message())
+            self.assertEqual(ev["type"], "chat_message")
+            self.assertEqual(ev["message"]["text"], "Lunch ready")
+
+            # Upload WAV voice clip
+            wav_bytes = pcm16_to_wav_bytes(b"\x01\x00" * 4000, sample_rate=16000)
+            r_clip = await client.post(
+                f"https://localhost:{self.https_port}/api/send-clip",
+                files={"audio": ("clip.wav", wav_bytes, "audio/wav")},
+                data={"sender_id": "ubuntu-1", "sender_name": "Ubuntu"},
+            )
+            self.assertEqual(r_clip.status_code, 200)
+            audio_url = r_clip.json()["message"]["audio_url"]
+
+            ev_clip = json.loads(await ws_iphone.read_message())
+            self.assertEqual(ev_clip["type"], "chat_message")
+            self.assertTrue(ev_clip["auto_play"])
+
+            # Download stored WAV with Range header (iOS Safari requirement)
+            r_audio = await client.get(
+                f"https://localhost:{self.https_port}{audio_url}",
+                headers={"Range": "bytes=0-43"},
+            )
+            self.assertIn(r_audio.status_code, (200, 206))
+            self.assertTrue(r_audio.content.startswith(b"RIFF"))
+
+            ws_iphone.close()
+
+    @tornado.testing.gen_test
+    async def test_live_ptt_channel_lock_streaming_and_saved_clip(self) -> None:
+        ws_ubuntu, _ = await self._connect_ws("ubuntu-1", "Ubuntu")
+        ws_iphone, _ = await self._connect_ws("iphone-1", "iPhone")
+
+        # Drain presence update from ubuntu-1 when iphone-1 joined
+        pres = json.loads(await ws_ubuntu.read_message())
+        self.assertEqual(pres["type"], "presence")
+
+        # Ubuntu starts Live PTT
+        await ws_ubuntu.write_message(json.dumps({"type": "live_start", "sample_rate": 16000}))
+
+        u_start = json.loads(await ws_ubuntu.read_message())
+        i_start = json.loads(await ws_iphone.read_message())
+        self.assertEqual(u_start["type"], "live_start")
+        self.assertEqual(i_start["type"], "live_start")
+        self.assertEqual(i_start["speaker"]["sender_name"], "Ubuntu")
+
+        # iPhone tries to barge in -> denied
+        await ws_iphone.write_message(json.dumps({"type": "live_start", "sample_rate": 16000}))
+        denied = json.loads(await ws_iphone.read_message())
+        self.assertEqual(denied["type"], "live_denied")
+
+        # Ubuntu streams 3200 bytes (100ms) of PCM audio
+        pcm_chunk = b"\x10\x00" * 1600
+        await ws_ubuntu.write_message(pcm_chunk, binary=True)
+        received_pcm = await ws_iphone.read_message()
+        self.assertEqual(received_pcm, pcm_chunk)
+
+        # Ubuntu releases PTT -> both get live_end + saved live_voice clip in history
+        await ws_ubuntu.write_message(json.dumps({"type": "live_end"}))
+        u_end = json.loads(await ws_ubuntu.read_message())
+        i_end = json.loads(await ws_iphone.read_message())
+        self.assertEqual(u_end["type"], "live_end")
+        self.assertEqual(i_end["type"], "live_end")
+
+        u_saved = json.loads(await ws_ubuntu.read_message())
+        self.assertEqual(u_saved["type"], "chat_message")
+        self.assertEqual(u_saved["message"]["kind"], "live_voice")
+        self.assertTrue(u_saved["message"]["audio_url"].startswith("/api/audio/"))
+
+        ws_ubuntu.close()
+        ws_iphone.close()
+
+    @tornado.testing.gen_test
+    async def test_smart_laptop_speaker_handoff(self) -> None:
+        self.config.laptop_speaker = True
+        with patch.object(self.hub.audio_bridge, "_player", "/usr/bin/pw-play"):
+            ws_local, _ = await self._connect_ws("local-1", "Ubuntu")
+            ws_iphone, _ = await self._connect_ws("iphone-1", "iPhone")
+            # Drain presence message on ws_local
+            await ws_local.read_message()
+
+            # Simulate iphone-1 arriving from LAN Wi-Fi rather than localhost
+            self.hub.clients["iphone-1"].is_local = False
+
+            # Local browser has NOT unlocked audio yet -> laptop speaker bridge handles iPhone audio
+            self.assertTrue(self.hub.should_use_laptop_speaker("iphone-1"))
+            # Local sender never echoes back to laptop speaker
+            self.assertFalse(self.hub.should_use_laptop_speaker("local-1"))
+
+            # Once local browser reports audio unlocked, laptop speaker yields to browser
+            await ws_local.write_message(json.dumps({"type": "audio_state", "unlocked": True}))
+            await tornado.gen.sleep(0.05)
+            self.assertFalse(self.hub.should_use_laptop_speaker("iphone-1"))
+
+            ws_local.close()
+            ws_iphone.close()
+
+    @tornado.testing.gen_test
+    async def test_tailscale_urls_and_forwarded_for_remote_detection(self) -> None:
+        with patch("walkie.server.detect_tailscale_dns", return_value="laptop.tailnet.ts.net"):
+            urls = self.hub.get_lan_urls()
+            self.assertEqual(urls["tailscale"], ["https://laptop.tailnet.ts.net"])
+
+        # Simulate a client proxied via Tailscale Serve from a remote Tailscale IP (100.64.0.9)
+        req = tornado.httpclient.HTTPRequest(
+            f"wss://localhost:{self.https_port}/ws?client_id=ts-iphone&name=iPhone&device=ios&pin=2468",
+            headers={"X-Forwarded-For": "100.64.0.9"},
+            ssl_options=self.client_ssl,
+        )
+        ws_ts = await tornado.websocket.websocket_connect(req)
+        welcome = json.loads(await ws_ts.read_message())
+        self.assertEqual(welcome["type"], "welcome")
+        self.assertIn("ts-iphone", self.hub.clients)
+        self.assertFalse(self.hub.clients["ts-iphone"].is_local)
+        self.assertEqual(self.hub.clients["ts-iphone"].remote_ip, "100.64.0.9")
+        ws_ts.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

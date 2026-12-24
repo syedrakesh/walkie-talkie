@@ -440,6 +440,53 @@ class WalkieServerIntegrationTests(tornado.testing.AsyncTestCase):
             self.assertTrue(r_wav.content.startswith(b"RIFF"))
 
     @tornado.testing.gen_test
+    async def test_quiet_clip_upload_is_normalized_for_playback(self) -> None:
+        import io
+        import math
+        import struct
+        import subprocess
+        import wave
+
+        # Generate quiet 440Hz sine (peak ~1200, similar to iPhone MediaRecorder at arm's length)
+        pcm = struct.pack(
+            "<" + "h" * 24000,
+            *[int(1200 * math.sin(2 * math.pi * 440 * i / 24000)) for i in range(24000)],
+        )
+        wav_quiet = pcm16_to_wav_bytes(pcm, sample_rate=24000)
+        mp4_quiet = self.root / "quiet.mp4"
+        wav_src = self.root / "quiet.wav"
+        wav_src.write_bytes(wav_quiet)
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(wav_src), "-c:a", "aac", str(mp4_quiet)],
+            check=True,
+        )
+
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "home", "pin": "2468"},
+            )
+            for fname, payload, mime in (
+                ("quiet.wav", wav_quiet, "audio/wav"),
+                ("quiet.mp4", mp4_quiet.read_bytes(), "audio/mp4"),
+            ):
+                r_clip = await client.post(
+                    f"https://localhost:{self.https_port}/api/send-clip",
+                    files={"audio": (fname, payload, mime)},
+                    data={"room_id": "home", "sender_id": "iphone-1", "sender_name": "iPhone"},
+                )
+                self.assertEqual(r_clip.status_code, 200)
+                audio_url = r_clip.json()["message"]["audio_url"]
+                r_wav = await client.get(f"https://localhost:{self.https_port}{audio_url}")
+                self.assertEqual(r_wav.status_code, 200)
+                with wave.open(io.BytesIO(r_wav.content), "rb") as wf:
+                    n = wf.getnframes()
+                    out_samples = struct.unpack(f"<{n}h", wf.readframes(n))
+                peak = max(abs(x) for x in out_samples)
+                self.assertGreaterEqual(peak, 4000, f"{fname} should be boosted loudly (peak={peak})")
+                self.assertLessEqual(peak, 32767)
+
+    @tornado.testing.gen_test
     async def test_four_concurrent_users_token_auth_and_stale_reconnect_guard(self) -> None:
         # Obtain fallback auth_token (cookie-less clients / in-app WebViews)
         async with httpx.AsyncClient(verify=self.client_ssl) as client:

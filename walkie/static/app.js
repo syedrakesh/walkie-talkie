@@ -64,6 +64,7 @@
   let audioCtx = null;
   let audioUnlocked = false;
   let gateDismissed = false;
+  let captureWorkletPromise = null;
   let playerWorkletPromise = null;
   let playerNode = null;
   let playerInitFailed = false;
@@ -74,6 +75,9 @@
   let micSource = null;
   let workletNode = null;
   let scriptNode = null;
+  let captureSilentGain = null;
+  let captureWatchdogTimer = 0;
+  let captureBlocksSeen = 0;
   let mediaRecorder = null;
   let recordedMediaChunks = [];
   let recordedMimeType = "";
@@ -83,6 +87,7 @@
   let resampleBuf = new Float32Array(0);
   let resamplePhase = 0;
   let captureTailBuf = new Float32Array(0);
+  let consecutiveFullDrops = 0;
   let liveAgcGain = 1.0;
   let voiceFilterRate = 0;
   let voiceFilterCoeff = null;
@@ -206,9 +211,13 @@
       const Ctx = window.AudioContext || window.webkitAudioContext;
       audioCtx = new Ctx();
       audioCtx.onstatechange = () => {
-        if (audioCtx && audioCtx.state === "running") {
+        if (!audioCtx) return;
+        if (audioCtx.state === "running") {
           markAudioUnlocked();
         } else {
+          if (isHoldingPtt || isRecording) {
+            audioCtx.resume().catch(() => {});
+          }
           markAudioLocked();
         }
       };
@@ -322,7 +331,7 @@
   }
 
   function playPttStartBeep() {
-    playTone([880, 1180], 0.045, 0.045);
+    playTone([880, 1180], 0.038, 0.035);
   }
 
   function playRogerBeep() {
@@ -338,6 +347,7 @@
     resampleBuf = new Float32Array(0);
     resamplePhase = 0;
     captureTailBuf = new Float32Array(0);
+    consecutiveFullDrops = 0;
     liveAgcGain = 1.0;
     voiceFilterState = { hx1: 0, hx2: 0, hy1: 0, hy2: 0, lx1: 0, lx2: 0, ly1: 0, ly2: 0 };
   }
@@ -456,6 +466,12 @@
             }
           }
           if (!periodicTone) {
+            if (k >= len && consecutiveFullDrops >= 2) {
+              // Never swallow an entire capture stream if a driver repeats steady frames
+              consecutiveFullDrops = 0;
+              break;
+            }
+            consecutiveFullDrops = k >= len ? consecutiveFullDrops + 1 : 0;
             emitted = k >= len ? new Float32Array(0) : samples.subarray(k);
             break;
           }
@@ -463,6 +479,9 @@
       }
     }
 
+    if (emitted.length === samples.length) {
+      consecutiveFullDrops = 0;
+    }
     if (emitted.length > 0) {
       const keepMax = 4096;
       const combined = new Float32Array(captureTailBuf.length + emitted.length);
@@ -940,8 +959,11 @@
     }
 
     const inputRate = ctx.sampleRate;
+    captureBlocksSeen = 0;
+    clearTimeout(captureWatchdogTimer);
 
     const handleCaptureBlock = (rawFloat) => {
+      captureBlocksSeen += 1;
       const cleanFloat = dedupeCaptureFloatFrames(rawFloat);
       if (cleanFloat.length === 0) return;
       const filteredFloat = applyVoiceBandFilter(cleanFloat, inputRate);
@@ -953,34 +975,67 @@
       }
     };
 
+    const attachScriptCapture = () => {
+      if (!micSource || !micStream) return;
+      scriptNode = ctx.createScriptProcessor(2048, 1, 1);
+      scriptNode.onaudioprocess = (ev) => handleCaptureBlock(ev.inputBuffer.getChannelData(0));
+      captureSilentGain = ctx.createGain();
+      captureSilentGain.gain.value = 1e-5; // non-zero keeps mobile audio graphs from pruning mic pulls
+      micSource.connect(scriptNode);
+      scriptNode.connect(captureSilentGain);
+      captureSilentGain.connect(ctx.destination);
+    };
+
+    // Recover automatically if mobile OS suspends audioCtx or stalls AudioWorklet after getUserMedia()
+    captureWatchdogTimer = setTimeout(() => {
+      if ((!isHoldingPtt && !isRecording) || !micSource || captureBlocksSeen > 0) return;
+      if (ctx.state !== "running") {
+        ctx.resume().catch(() => {});
+      }
+      if (workletNode) {
+        try {
+          workletNode.disconnect();
+          workletNode.port.onmessage = null;
+        } catch (_) {}
+        workletNode = null;
+        if (captureSilentGain) {
+          try {
+            captureSilentGain.disconnect();
+          } catch (_) {}
+          captureSilentGain = null;
+        }
+        attachScriptCapture();
+      }
+    }, 450);
+
     if (!isIos && ctx.audioWorklet && window.AudioWorkletNode) {
       try {
-        await ctx.audioWorklet.addModule(
-          `/static/pcm-worklet.js?v=${encodeURIComponent(ASSET_V)}`
-        );
+        if (!captureWorkletPromise) {
+          captureWorkletPromise = ctx.audioWorklet.addModule(
+            `/static/pcm-worklet.js?v=${encodeURIComponent(ASSET_V)}`
+          );
+        }
+        await captureWorkletPromise;
         workletNode = new AudioWorkletNode(ctx, "pcm-capture-processor");
         workletNode.port.onmessage = (ev) => handleCaptureBlock(ev.data);
         micSource.connect(workletNode);
-        const silentGain = ctx.createGain();
-        silentGain.gain.value = 0;
-        workletNode.connect(silentGain);
-        silentGain.connect(ctx.destination);
+        captureSilentGain = ctx.createGain();
+        captureSilentGain.gain.value = 1e-5;
+        workletNode.connect(captureSilentGain);
+        captureSilentGain.connect(ctx.destination);
         return;
       } catch (_) {
+        captureWorkletPromise = null;
         // Fallback to ScriptProcessorNode below
       }
     }
 
-    scriptNode = ctx.createScriptProcessor(2048, 1, 1);
-    scriptNode.onaudioprocess = (ev) => handleCaptureBlock(ev.inputBuffer.getChannelData(0));
-    const silentGain = ctx.createGain();
-    silentGain.gain.value = 0;
-    micSource.connect(scriptNode);
-    scriptNode.connect(silentGain);
-    silentGain.connect(ctx.destination);
+    attachScriptCapture();
   }
 
   function stopMicCapture() {
+    clearTimeout(captureWatchdogTimer);
+    captureWatchdogTimer = 0;
     updateVuMeter(0, true);
     if (vuRafId) {
       cancelAnimationFrame(vuRafId);
@@ -996,6 +1051,10 @@
       scriptNode.disconnect();
       scriptNode.onaudioprocess = null;
       scriptNode = null;
+    }
+    if (captureSilentGain) {
+      captureSilentGain.disconnect();
+      captureSilentGain = null;
     }
     if (micSource) {
       micSource.disconnect();
@@ -1049,6 +1108,15 @@
       pttIcon.textContent = "🔴";
       pttLabel.textContent = pttMode === "live" ? "LIVE ON AIR…" : "RECORDING CLIP…";
       pttHint.textContent = "Release to send";
+      return;
+    }
+
+    if (isHoldingPtt) {
+      pttBtn.classList.add("recording");
+      pttBtn.classList.remove("disabled");
+      pttIcon.textContent = "⏳";
+      pttLabel.textContent = "OPENING MIC…";
+      pttHint.textContent = "Hold steady";
       return;
     }
 
@@ -1106,6 +1174,12 @@
     liveOutBuffer = [];
     liveOutSamples = 0;
     resetResampler();
+    updatePttUi();
+
+    const pressStartMs = performance.now();
+    if (chkRadioBeeps.checked) {
+      playPttStartBeep();
+    }
 
     try {
       await startMicCapture(
@@ -1131,19 +1205,24 @@
           mediaRecorder = null;
         }
         stopMicCapture();
+        updatePttUi();
         return;
       }
 
       if (pttMode === "live" && chkRadioBeeps.checked) {
-        playPttStartBeep();
-        // Let the ~90ms chirp finish and AEC settle before opening live audio broadcast
-        await new Promise((resolve) => setTimeout(resolve, 105));
-        if (!isHoldingPtt) {
-          stopMicCapture();
-          return;
+        const remainingChirpMs = Math.max(0, 80 - (performance.now() - pressStartMs));
+        if (remainingChirpMs > 8) {
+          await new Promise((resolve) => setTimeout(resolve, remainingChirpMs));
+          if (!isHoldingPtt) {
+            stopMicCapture();
+            updatePttUi();
+            return;
+          }
         }
-      } else if (pttMode !== "live") {
-        playPttStartBeep();
+      }
+
+      if (audioCtx && audioCtx.state !== "running") {
+        await audioCtx.resume().catch(() => {});
       }
 
       resetResampler();
@@ -1158,6 +1237,7 @@
       isRecording = false;
       mediaRecorder = null;
       stopMicCapture();
+      updatePttUi();
       showToast(err.message || "Microphone access denied");
     }
   }

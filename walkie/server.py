@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import hashlib
 import hmac
 import html
+import io
 import json
+import math
 import os
 import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -963,7 +968,75 @@ class SendTextHandler(BaseApiHandler):
 
 class SendClipHandler(BaseApiHandler):
     @staticmethod
-    def _transcode_to_wav_sync(raw_bytes: bytes, ext: str = ".webm") -> bytes:
+    def _normalize_wav_speech_sync(wav_bytes: bytes) -> bytes:
+        """Boost quiet voice clips cleanly toward live PTT loudness without clipping peaks."""
+        try:
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                sr = wf.getframerate()
+                nframes = wf.getnframes()
+                pcm_raw = wf.readframes(nframes)
+        except (wave.Error, EOFError):
+            return wav_bytes
+
+        if ch != 1 or sw != 2 or nframes == 0 or sr < 8000:
+            return wav_bytes
+
+        samples = array.array("h")
+        samples.frombytes(pcm_raw)
+        if sys.byteorder != "little":
+            samples.byteswap()
+
+        chunk_len = max(1, sr // 20)  # 50 ms windows
+        chunk_rmss: list[float] = []
+        peak = 0
+        for start in range(0, len(samples), chunk_len):
+            chunk = samples[start : start + chunk_len]
+            if not chunk:
+                continue
+            sq_sum = 0.0
+            for v in chunk:
+                av = abs(v)
+                if av > peak:
+                    peak = av
+                sq_sum += v * v
+            if len(chunk) >= max(8, chunk_len // 4):
+                chunk_rmss.append(math.sqrt(sq_sum / len(chunk)))
+
+        if not chunk_rmss or peak < 200:
+            return wav_bytes
+
+        chunk_rmss.sort()
+        speech_rms = chunk_rmss[int((len(chunk_rmss) - 1) * 0.9)]
+        if speech_rms < 50.0:
+            return wav_bytes
+
+        gain = min(14.0, max(1.0, 4200.0 / speech_rms))
+        if gain <= 1.05 and peak <= 28000:
+            return wav_bytes
+
+        thresh = 0.82 * 32767.0
+        head = 0.18 * 32767.0
+        out = array.array("h", [0] * len(samples))
+        for i, v in enumerate(samples):
+            val = v * gain
+            if val > thresh:
+                val = thresh + head * math.tanh((val - thresh) / head)
+            elif val < -thresh:
+                val = -thresh - head * math.tanh((-val - thresh) / head)
+            if val > 32767.0:
+                val = 32767.0
+            elif val < -32767.0:
+                val = -32767.0
+            out[i] = int(round(val))
+
+        if sys.byteorder != "little":
+            out.byteswap()
+        return pcm16_to_wav_bytes(out.tobytes(), sample_rate=sr)
+
+    @classmethod
+    def _transcode_to_wav_sync(cls, raw_bytes: bytes, ext: str = ".webm") -> bytes:
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             raise ValueError("Server ffmpeg is missing; please upload WAV audio")
@@ -980,6 +1053,8 @@ class SendClipHandler(BaseApiHandler):
                     "-y",
                     "-i",
                     str(in_path),
+                    "-af",
+                    "highpass=f=130,lowpass=f=7000",
                     "-ac",
                     "1",
                     "-ar",
@@ -995,7 +1070,7 @@ class SendClipHandler(BaseApiHandler):
             if proc.returncode != 0 or not out_path.is_file():
                 err = proc.stderr.decode(errors="ignore").strip()[:120]
                 raise ValueError(f"Could not decode audio upload: {err or 'ffmpeg failed'}")
-            return out_path.read_bytes()
+            return cls._normalize_wav_speech_sync(out_path.read_bytes())
 
     async def post(self) -> None:
         files = self.request.files.get("audio")
@@ -1036,7 +1111,7 @@ class SendClipHandler(BaseApiHandler):
 
         is_riff_wav = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE"
         if is_riff_wav:
-            wav_bytes = raw_bytes
+            wav_bytes = await asyncio.to_thread(self._normalize_wav_speech_sync, raw_bytes)
         else:
             ext = Path(upload_name).suffix.lower()
             if not ext or ext == ".wav":

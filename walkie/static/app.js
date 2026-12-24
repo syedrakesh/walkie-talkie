@@ -4,7 +4,7 @@
   const ASSET_V = window.__ASSET_V || "1";
   const TARGET_RATE = 24000;
   const LIVE_BATCH_SAMPLES = 1536; // ~64ms at 24 kHz
-  const LIVE_JITTER_SEC = 0.14;    // 140ms fallback jitter cushion
+  const LIVE_JITTER_SEC = 0.20;    // 200ms fallback jitter cushion for 5G/Funnel
   window.__walkieStats = window.__walkieStats || { liveFramesPlayed: 0 };
 
   // Per-tab client identity so opening multiple tabs on one device does not collide
@@ -72,7 +72,6 @@
   let upsamplePhase = 0;
   let micStream = null;
   let micSource = null;
-  let micFilter = null;
   let workletNode = null;
   let scriptNode = null;
   let mediaRecorder = null;
@@ -85,6 +84,9 @@
   let resamplePhase = 0;
   let captureTailBuf = new Float32Array(0);
   let liveAgcGain = 1.0;
+  let voiceFilterRate = 0;
+  let voiceFilterCoeff = null;
+  let voiceFilterState = { hx1: 0, hx2: 0, hy1: 0, hy2: 0, lx1: 0, lx2: 0, ly1: 0, ly2: 0 };
   let capturedClipChunks = [];
   let liveOutBuffer = [];
   let liveOutSamples = 0;
@@ -337,6 +339,72 @@
     resamplePhase = 0;
     captureTailBuf = new Float32Array(0);
     liveAgcGain = 1.0;
+    voiceFilterState = { hx1: 0, hx2: 0, hy1: 0, hy2: 0, lx1: 0, lx2: 0, ly1: 0, ly2: 0 };
+  }
+
+  function makeBiquadCoeffs(type, fc, fs) {
+    const w0 = (2 * Math.PI * fc) / fs;
+    const c = Math.cos(w0);
+    const alpha = Math.sin(w0) / (2 * Math.SQRT1_2);
+    const a0 = 1 + alpha;
+    if (type === "highpass") {
+      return {
+        b0: ((1 + c) / 2) / a0,
+        b1: -(1 + c) / a0,
+        b2: ((1 + c) / 2) / a0,
+        a1: (-2 * c) / a0,
+        a2: (1 - alpha) / a0,
+      };
+    }
+    return {
+      b0: ((1 - c) / 2) / a0,
+      b1: (1 - c) / a0,
+      b2: ((1 - c) / 2) / a0,
+      a1: (-2 * c) / a0,
+      a2: (1 - alpha) / a0,
+    };
+  }
+
+  // Runs after deduping raw WebKit input so filter state never masks repeated hardware buffers.
+  // 160 Hz HPF removes mobile handling/wind rumble; 6800 Hz LPF trims high-freq MEMS mic hiss.
+  function applyVoiceBandFilter(samples, sampleRate) {
+    if (samples.length === 0 || !sampleRate) return samples;
+    if (voiceFilterRate !== sampleRate || !voiceFilterCoeff) {
+      voiceFilterRate = sampleRate;
+      voiceFilterCoeff = {
+        hp: makeBiquadCoeffs("highpass", Math.min(160, sampleRate * 0.1), sampleRate),
+        lp: makeBiquadCoeffs("lowpass", Math.min(6800, sampleRate * 0.42), sampleRate),
+      };
+    }
+    const { hp, lp } = voiceFilterCoeff;
+    const st = voiceFilterState;
+    const out = new Float32Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i];
+      const yh =
+        hp.b0 * x +
+        hp.b1 * st.hx1 +
+        hp.b2 * st.hx2 -
+        hp.a1 * st.hy1 -
+        hp.a2 * st.hy2;
+      st.hx2 = st.hx1;
+      st.hx1 = x;
+      st.hy2 = st.hy1;
+      st.hy1 = yh;
+
+      const yl =
+        lp.b0 * yh +
+        lp.b1 * st.lx1 +
+        lp.b2 * st.lx2 -
+        lp.a1 * st.ly1 -
+        lp.a2 * st.ly2;
+      st.lx2 = st.lx1;
+      st.lx1 = yh;
+      st.ly2 = st.ly1;
+      st.ly1 = yl;
+      out[i] = yl;
+    }
+    return out;
   }
 
   // Strips bit-exact trailing/full-block overlaps caused intermittently by iOS WebKit's capture buffer
@@ -406,7 +474,8 @@
     return emitted;
   }
 
-  // Adaptive speech gain floor + soft limiter (keeps quiet mic crisp without boosting silence)
+  // Gentle downward noise squelch + conservative speech leveler with smooth per-sample ramping.
+  // Avoids amplifying handheld mobile background hiss or causing block-edge clicks.
   function applyLiveSpeechAgc(samples) {
     if (samples.length === 0) return samples;
     const rms = computeRms(samples);
@@ -415,21 +484,27 @@
       const av = Math.abs(samples[i]);
       if (av > peak) peak = av;
     }
-    if (peak * liveAgcGain > 0.85) {
-      liveAgcGain = Math.max(1.0, 0.82 / Math.max(0.001, peak));
-    } else if (rms > 0.004) {
-      const desired = Math.min(5.0, Math.max(1.0, 0.14 / rms));
-      const rate = desired < liveAgcGain ? 0.35 : 0.08;
-      liveAgcGain += (desired - liveAgcGain) * rate;
-    } else if (liveAgcGain > 1.5) {
-      liveAgcGain += (1.5 - liveAgcGain) * 0.03;
+
+    let targetGain = 1.0;
+    if (rms < 0.007) {
+      targetGain = 0.28; // Softly squelch ambient room/handling noise between words
+    } else if (rms < 0.018) {
+      targetGain = 1.0;  // Do not amplify low breath/rustle
+    } else {
+      targetGain = Math.min(1.85, Math.max(1.0, 0.14 / rms));
+    }
+    if (peak * targetGain > 0.85) {
+      targetGain = Math.max(0.28, 0.82 / Math.max(0.001, peak));
     }
 
-    if (Math.abs(liveAgcGain - 1.0) < 0.05) return samples;
     const out = new Float32Array(samples.length);
+    let g = liveAgcGain;
+    const coeff = targetGain < g ? 0.012 : 0.003;
     for (let i = 0; i < samples.length; i++) {
-      out[i] = samples[i] * liveAgcGain;
+      g += (targetGain - g) * coeff;
+      out[i] = samples[i] * g;
     }
+    liveAgcGain = g;
     return out;
   }
 
@@ -711,7 +786,7 @@
     livePlaySampleRate = sampleRate || TARGET_RATE;
 
     if (!livePlayPrimed) {
-      const prebufferSamples = Math.floor(livePlaySampleRate * 0.11);
+      const prebufferSamples = Math.floor(livePlaySampleRate * 0.16);
       if (livePlayQueuedSamples < prebufferSamples) {
         return;
       }
@@ -864,17 +939,13 @@
       }
     }
 
-    micFilter = ctx.createBiquadFilter();
-    micFilter.type = "highpass";
-    micFilter.frequency.value = 100;
-    micFilter.Q.value = 0.7;
-    micSource.connect(micFilter);
     const inputRate = ctx.sampleRate;
 
     const handleCaptureBlock = (rawFloat) => {
       const cleanFloat = dedupeCaptureFloatFrames(rawFloat);
       if (cleanFloat.length === 0) return;
-      const leveledFloat = applyLiveSpeechAgc(cleanFloat);
+      const filteredFloat = applyVoiceBandFilter(cleanFloat, inputRate);
+      const leveledFloat = applyLiveSpeechAgc(filteredFloat);
       updateVuMeter(computeRms(leveledFloat));
       const int16 = downsampleToInt16(leveledFloat, inputRate, TARGET_RATE);
       if (int16.length > 0) {
@@ -889,7 +960,7 @@
         );
         workletNode = new AudioWorkletNode(ctx, "pcm-capture-processor");
         workletNode.port.onmessage = (ev) => handleCaptureBlock(ev.data);
-        micFilter.connect(workletNode);
+        micSource.connect(workletNode);
         const silentGain = ctx.createGain();
         silentGain.gain.value = 0;
         workletNode.connect(silentGain);
@@ -904,7 +975,7 @@
     scriptNode.onaudioprocess = (ev) => handleCaptureBlock(ev.inputBuffer.getChannelData(0));
     const silentGain = ctx.createGain();
     silentGain.gain.value = 0;
-    micFilter.connect(scriptNode);
+    micSource.connect(scriptNode);
     scriptNode.connect(silentGain);
     silentGain.connect(ctx.destination);
   }
@@ -925,10 +996,6 @@
       scriptNode.disconnect();
       scriptNode.onaudioprocess = null;
       scriptNode = null;
-    }
-    if (micFilter) {
-      micFilter.disconnect();
-      micFilter = null;
     }
     if (micSource) {
       micSource.disconnect();
@@ -1067,12 +1134,23 @@
         return;
       }
 
+      if (pttMode === "live" && chkRadioBeeps.checked) {
+        playPttStartBeep();
+        // Let the ~90ms chirp finish and AEC settle before opening live audio broadcast
+        await new Promise((resolve) => setTimeout(resolve, 105));
+        if (!isHoldingPtt) {
+          stopMicCapture();
+          return;
+        }
+      } else if (pttMode !== "live") {
+        playPttStartBeep();
+      }
+
       resetResampler();
       isRecording = true;
       if (pttMode === "live" && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "live_start", sample_rate: TARGET_RATE }));
       }
-      playPttStartBeep();
       updatePttUi();
       updateChannelBanner();
     } catch (err) {

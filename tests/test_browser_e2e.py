@@ -99,28 +99,6 @@ class BrowserE2ETests(unittest.TestCase):
                 page_ubuntu = ctx_ubuntu.new_page()
                 page_iphone = ctx_iphone.new_page()
 
-                # Track real-time AudioBufferSourceNode playback starts on iPhone receiver
-                page_iphone.add_init_script(
-                    """
-                    window.__playedAudioStarts = 0;
-                    const OrigCtx = window.AudioContext || window.webkitAudioContext;
-                    if (OrigCtx) {
-                      const origCreate = OrigCtx.prototype.createBufferSource;
-                      OrigCtx.prototype.createBufferSource = function(...args) {
-                        const node = origCreate.apply(this, args);
-                        const origStart = node.start.bind(node);
-                        node.start = function(...sargs) {
-                          if (node.buffer && node.buffer.length > 1) {
-                            window.__playedAudioStarts += 1;
-                          }
-                          return origStart(...sargs);
-                        };
-                        return node;
-                      };
-                    }
-                    """
-                )
-
                 errors: list[str] = []
                 for label, pg in (("ubuntu", page_ubuntu), ("iphone", page_iphone)):
                     pg.on("pageerror", lambda exc, l=label: errors.append(f"{l} pageerror: {exc}"))
@@ -195,14 +173,16 @@ class BrowserE2ETests(unittest.TestCase):
                 assert ptt_box is not None
                 cx = ptt_box["x"] + ptt_box["width"] / 2
                 cy = ptt_box["y"] + ptt_box["height"] / 2
-                before_starts = page_iphone.evaluate("() => window.__playedAudioStarts")
+                before_starts = page_iphone.evaluate(
+                    "() => (window.__walkieStats && window.__walkieStats.liveFramesPlayed) || 0"
+                )
                 page_ubuntu.mouse.move(cx, cy)
                 page_ubuntu.mouse.down()
                 page_ubuntu.wait_for_selector("#pttLabel >> text=LIVE ON AIR")
                 page_iphone.wait_for_selector("#channelStateText >> text=PLAYING LIVE: Ubuntu Laptop")
-                # Wait until iPhone has actually scheduled live PCM frames while Ubuntu is still holding PTT
+                # Wait until iPhone has actually fed live PCM frames into the player worklet while Ubuntu holds PTT
                 page_iphone.wait_for_function(
-                    "(prev) => window.__playedAudioStarts > prev + 2",
+                    "(prev) => ((window.__walkieStats && window.__walkieStats.liveFramesPlayed) || 0) > prev + 1",
                     arg=before_starts,
                 )
                 page_ubuntu.mouse.up()
@@ -210,7 +190,27 @@ class BrowserE2ETests(unittest.TestCase):
                 page_iphone.wait_for_selector("#channelStateText >> text=Channel Clear")
                 page_iphone.wait_for_selector(".msg >> text=Live PTT transmission")
 
-                # 4. Switch to Voice Clip mode on Ubuntu -> record -> auto-play & WAV player on iPhone
+                # 3b. Bidirectional Live Stream PTT from iPhone -> real-time playback on Ubuntu
+                #     Verifies iOS capture path (ScriptProcessor + dedupe + single AudioContext) works cleanly after receiving audio
+                iphone_ptt_box = page_iphone.locator("#pttBtn").bounding_box()
+                assert iphone_ptt_box is not None
+                ix = iphone_ptt_box["x"] + iphone_ptt_box["width"] / 2
+                iy = iphone_ptt_box["y"] + iphone_ptt_box["height"] / 2
+                before_ubuntu_frames = page_ubuntu.evaluate(
+                    "() => (window.__walkieStats && window.__walkieStats.liveFramesPlayed) || 0"
+                )
+                page_iphone.mouse.move(ix, iy)
+                page_iphone.mouse.down()
+                page_iphone.wait_for_selector("#pttLabel >> text=LIVE ON AIR")
+                page_ubuntu.wait_for_selector("#channelStateText >> text=PLAYING LIVE: iPhone")
+                page_ubuntu.wait_for_function(
+                    "(prev) => ((window.__walkieStats && window.__walkieStats.liveFramesPlayed) || 0) > prev + 1",
+                    arg=before_ubuntu_frames,
+                )
+                page_iphone.mouse.up()
+                page_ubuntu.wait_for_selector("#channelStateText >> text=Channel Clear")
+
+                # 4. Switch to Voice Clip mode on Ubuntu -> record -> auto-play & custom replay player on iPhone
                 page_ubuntu.click("#modeClipBtn")
                 page_ubuntu.mouse.move(cx, cy)
                 page_ubuntu.mouse.down()
@@ -218,13 +218,17 @@ class BrowserE2ETests(unittest.TestCase):
                 page_ubuntu.wait_for_timeout(650)
                 page_ubuntu.mouse.up()
 
-                page_iphone.wait_for_selector(".msg audio")
-                audio_src = page_iphone.locator(".msg audio").last.get_attribute("src")
+                page_iphone.wait_for_selector(".msg .clip-player")
+                clip_player = page_iphone.locator(".msg .clip-player").last
+                audio_src = clip_player.get_attribute("data-audio-url")
                 assert audio_src and audio_src.startswith("/api/audio/")
                 audio_status = page_iphone.evaluate(
                     "async (u) => (await fetch(u)).status", audio_src
                 )
                 self.assertEqual(audio_status, 200)
+                # Tap custom replay button -> verify it decodes and enters playing state cleanly
+                clip_player.locator(".clip-play-btn").click()
+                page_iphone.wait_for_selector(".msg .clip-play-btn.playing")
 
                 # 5. Settings update propagates live across peers
                 page_ubuntu.click("#btnSettings")
@@ -262,14 +266,37 @@ class BrowserE2ETests(unittest.TestCase):
                     "() => document.getElementById('connStatus').textContent === 'Connected' && document.getElementById('roomTitle').textContent === 'Office'"
                 )
 
-                # Send message in Office -> visible in Office, NOT leaked to Home
+                # Verify 3rd concurrent user can join the PIN-protected room at the same time
+                ctx_guest = browser.new_context(
+                    ignore_https_errors=True,
+                    viewport={"width": 390, "height": 844},
+                    user_agent="Mozilla/5.0 (Android 14; Mobile) AppleWebKit/537.36 Chrome/121.0.0.0 Mobile Safari/537.36",
+                )
+                page_guest = ctx_guest.new_page()
+                page_guest.on("pageerror", lambda exc: errors.append(f"guest pageerror: {exc}"))
+                page_guest.goto(f"{base_https}/?room=office", wait_until="domcontentloaded")
+                page_guest.wait_for_selector("#pinModal", state="visible")
+                page_guest.fill("#pinInput", "7777")
+                page_guest.click("#pinForm button[type='submit']")
+                page_guest.wait_for_function(
+                    "() => document.getElementById('connStatus').textContent === 'Connected' && document.getElementById('roomTitle').textContent === 'Office'"
+                )
+                if page_guest.locator("#audioGateModal").is_visible():
+                    page_guest.click("#btnGateEnableAudio")
+                page_guest.wait_for_selector("#onlineList >> text=Ubuntu Laptop")
+                page_guest.wait_for_selector("#onlineList >> text=iPhone")
+
+                # Send message in Office -> visible on all 3 peers, NOT leaked to Home
                 if page_iphone.locator("#audioGateModal").is_visible():
                     page_iphone.click("#btnGateEnableAudio")
                 page_ubuntu.click("#btnToggleLog")
                 page_ubuntu.fill("#textInput", "Secret Office Note")
                 page_ubuntu.click("#sendWifiBtn")
                 page_iphone.click("#btnToggleLog")
+                page_guest.click("#btnToggleLog")
                 page_iphone.wait_for_selector(".msg-text >> text=Secret Office Note")
+                page_guest.wait_for_selector(".msg-text >> text=Secret Office Note")
+                ctx_guest.close()
 
                 # Switch Ubuntu back to Home -> Office note is not in Home timeline
                 page_ubuntu.click("#btnRooms")

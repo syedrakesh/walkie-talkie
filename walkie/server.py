@@ -9,8 +9,11 @@ import hmac
 import html
 import json
 import os
+import shutil
 import socket
 import ssl
+import subprocess
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -117,7 +120,8 @@ class WalkieHub:
         self.ca_cert_path = ca_cert_path
         self.static_dir = static_dir
         self.icons_dir = icons_dir
-        self.session_secret = os.urandom(32)
+        self.session_secret = self._load_or_create_session_secret()
+        self.boot_token = uuid.uuid4().hex[:8]
         self.clients: dict[str, ClientSession] = {}
         self.active_speakers: dict[str, ActiveSpeaker] = {}
         self._laptop_stream_room_id: str | None = None
@@ -129,8 +133,26 @@ class WalkieHub:
         )
 
     # ------------------------------------------------------------------
-    # Signed per-room auth cookie helpers
+    # Signed per-room auth cookie + token fallback helpers
     # ------------------------------------------------------------------
+
+    def _load_or_create_session_secret(self) -> bytes:
+        key_path = self.config.data_path / "session.key"
+        try:
+            if key_path.is_file():
+                raw = bytes.fromhex(key_path.read_text(encoding="utf-8").strip())
+                if len(raw) >= 16:
+                    return raw
+        except Exception:
+            pass
+        secret = os.urandom(32)
+        try:
+            key_path.parent.mkdir(parents=True, exist_ok=True)
+            key_path.write_text(secret.hex(), encoding="utf-8")
+            os.chmod(key_path, 0o600)
+        except Exception:
+            pass
+        return secret
 
     def encode_auth_cookie(self, unlocked_map: dict[str, str]) -> str:
         raw = json.dumps(unlocked_map, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -156,7 +178,14 @@ class WalkieHub:
         return {}
 
     def get_handler_auth_map(self, handler: tornado.web.RequestHandler) -> dict[str, str]:
-        return self.decode_auth_cookie(handler.get_cookie(AUTH_COOKIE_NAME, ""))
+        merged = self.decode_auth_cookie(handler.get_cookie(AUTH_COOKIE_NAME, ""))
+        token = (
+            handler.request.headers.get("X-Walkie-Auth", "")
+            or handler.get_query_argument("token", "")
+        )
+        if token:
+            merged.update(self.decode_auth_cookie(token))
+        return merged
 
     def is_room_authorized(
         self,
@@ -186,22 +215,28 @@ class WalkieHub:
 
     def grant_room_cookie(
         self, handler: tornado.web.RequestHandler, room: RoomRecord
-    ) -> None:
+    ) -> str:
         auth_map = self.get_handler_auth_map(handler)
         if room.pin_required:
             auth_map[room.id] = room.pin_tag
         else:
             auth_map.pop(room.id, None)
         if auth_map:
+            token = self.encode_auth_cookie(auth_map)
+            is_https = (
+                handler.request.protocol == "https"
+                or handler.request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+            )
             handler.set_cookie(
                 AUTH_COOKIE_NAME,
-                self.encode_auth_cookie(auth_map),
+                token,
                 httponly=True,
                 samesite="Lax",
-                secure=True,
+                secure=is_https,
             )
-        else:
-            handler.clear_cookie(AUTH_COOKIE_NAME)
+            return token
+        handler.clear_cookie(AUTH_COOKIE_NAME)
+        return ""
 
     # ------------------------------------------------------------------
     # URLs & room listing
@@ -265,7 +300,7 @@ class WalkieHub:
         exclude_id: str | None = None,
     ) -> None:
         raw = json.dumps(payload)
-        dead: list[str] = []
+        dead: list[tuple[str, Any]] = []
         for cid, session in list(self.clients.items()):
             if room_id is not None and session.room_id != room_id:
                 continue
@@ -274,9 +309,9 @@ class WalkieHub:
             try:
                 session.handler.write_message(raw)
             except Exception:
-                dead.append(cid)
-        for cid in dead:
-            self.unregister_client(cid)
+                dead.append((cid, session.handler))
+        for cid, handler in dead:
+            self.unregister_client(cid, expected_handler=handler)
 
     def broadcast_binary(
         self,
@@ -285,7 +320,7 @@ class WalkieHub:
         room_id: str,
         exclude_id: str | None = None,
     ) -> None:
-        dead: list[str] = []
+        dead: list[tuple[str, Any]] = []
         for cid, session in list(self.clients.items()):
             if session.room_id != room_id:
                 continue
@@ -294,9 +329,9 @@ class WalkieHub:
             try:
                 session.handler.write_message(data, binary=True)
             except Exception:
-                dead.append(cid)
-        for cid in dead:
-            self.unregister_client(cid)
+                dead.append((cid, session.handler))
+        for cid, handler in dead:
+            self.unregister_client(cid, expected_handler=handler)
 
     def broadcast_rooms_updated(self) -> None:
         counts = self.room_online_counts()
@@ -311,7 +346,14 @@ class WalkieHub:
         ]
         self.broadcast_json({"type": "rooms_updated", "rooms": rooms_basic})
 
-    def unregister_client(self, client_id: str) -> None:
+    def unregister_client(
+        self, client_id: str, expected_handler: Any = None
+    ) -> None:
+        existing = self.clients.get(client_id)
+        if not existing:
+            return
+        if expected_handler is not None and existing.handler is not expected_handler:
+            return
         removed = self.clients.pop(client_id, None)
         if not removed:
             return
@@ -633,9 +675,17 @@ class IndexHandler(tornado.web.RequestHandler):
 
     def get(self) -> None:
         index_path = self.hub.static_dir / "index.html"
+        html_text = index_path.read_text(encoding="utf-8")
+        tok = self.hub.boot_token
+        html_text = html_text.replace(
+            '/static/styles.css"', f'/static/styles.css?v={tok}"'
+        ).replace(
+            '<script src="/static/app.js"></script>',
+            f'<script>window.__ASSET_V="{tok}";</script>\n  <script src="/static/app.js?v={tok}"></script>',
+        )
         self.set_header("Content-Type", "text/html; charset=utf-8")
         self.set_header("Cache-Control", "no-store, max-age=0")
-        self.write(index_path.read_bytes())
+        self.write(html_text.encode("utf-8"))
 
 
 class ServiceWorkerHandler(tornado.web.RequestHandler):
@@ -721,8 +771,8 @@ class AuthHandler(BaseApiHandler):
             self.write({"ok": False, "error": "Incorrect PIN"})
             return
 
-        self.hub.grant_room_cookie(self, room)
-        self.write({"ok": True, "room_id": room.id, "room_name": room.name})
+        token = self.hub.grant_room_cookie(self, room)
+        self.write({"ok": True, "room_id": room.id, "room_name": room.name, "auth_token": token})
 
 
 class RoomsHandler(BaseApiHandler):
@@ -744,15 +794,17 @@ class RoomsHandler(BaseApiHandler):
             self.write({"error": str(exc)})
             return
 
-        # Auto-unlock newly created room in creator's session cookie
-        self.hub.grant_room_cookie(self, room)
+        # Auto-unlock newly created room in creator's session cookie & fallback token
+        token = self.hub.grant_room_cookie(self, room)
         self.hub.broadcast_rooms_updated()
         auth_map = self.hub.get_handler_auth_map(self)
+        auth_map.update(self.hub.decode_auth_cookie(token))
         self.write(
             {
                 "ok": True,
                 "room": room.to_public_dict(online_count=0, unlocked=True),
                 "rooms": self.hub.list_public_rooms(auth_map),
+                "auth_token": token,
             }
         )
 
@@ -910,16 +962,55 @@ class SendTextHandler(BaseApiHandler):
 
 
 class SendClipHandler(BaseApiHandler):
-    def post(self) -> None:
+    @staticmethod
+    def _transcode_to_wav_sync(raw_bytes: bytes, ext: str = ".webm") -> bytes:
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise ValueError("Server ffmpeg is missing; please upload WAV audio")
+        with tempfile.TemporaryDirectory() as td:
+            in_path = Path(td) / f"upload{ext}"
+            out_path = Path(td) / "clip.wav"
+            in_path.write_bytes(raw_bytes)
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(in_path),
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-f",
+                    "wav",
+                    str(out_path),
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode != 0 or not out_path.is_file():
+                err = proc.stderr.decode(errors="ignore").strip()[:120]
+                raise ValueError(f"Could not decode audio upload: {err or 'ffmpeg failed'}")
+            return out_path.read_bytes()
+
+    async def post(self) -> None:
         files = self.request.files.get("audio")
+        upload_name = "clip.wav"
+        content_type = self.request.headers.get("Content-Type", "").lower()
         if files:
-            wav_bytes = files[0]["body"]
+            raw_bytes = files[0]["body"]
+            upload_name = files[0].get("filename") or "clip.wav"
+            content_type = str(files[0].get("content_type") or "").lower()
             room_id = self.get_body_argument("room_id", DEFAULT_ROOM_ID)
             sender_id = self.get_body_argument("sender_id", "")[:64] or uuid.uuid4().hex
             sender_name = self.get_body_argument("sender_name", "Device")[:40]
             caption = self.get_body_argument("text", "").strip()[:200]
         else:
-            wav_bytes = self.request.body
+            raw_bytes = self.request.body
             room_id = self.request.headers.get(
                 "X-Room-Id", self.get_query_argument("room", DEFAULT_ROOM_ID)
             )
@@ -933,15 +1024,36 @@ class SendClipHandler(BaseApiHandler):
         if not room or not self.require_room_auth(room):
             return
 
-        if not wav_bytes or len(wav_bytes) < 44:
+        if not raw_bytes or len(raw_bytes) < 44:
             self.set_status(400)
-            self.write({"error": "Empty or invalid WAV audio upload"})
+            self.write({"error": "Empty or invalid audio upload"})
             return
 
-        if len(wav_bytes) > 10 * 1024 * 1024:
+        if len(raw_bytes) > 10 * 1024 * 1024:
             self.set_status(413)
             self.write({"error": "Voice clip too large (max 10 MB)"})
             return
+
+        is_riff_wav = raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE"
+        if is_riff_wav:
+            wav_bytes = raw_bytes
+        else:
+            ext = Path(upload_name).suffix.lower()
+            if not ext or ext == ".wav":
+                if "mp4" in content_type or "m4a" in content_type:
+                    ext = ".mp4"
+                elif "ogg" in content_type:
+                    ext = ".ogg"
+                else:
+                    ext = ".webm"
+            try:
+                wav_bytes = await asyncio.to_thread(
+                    self._transcode_to_wav_sync, raw_bytes, ext
+                )
+            except ValueError as exc:
+                self.set_status(400)
+                self.write({"error": str(exc)})
+                return
 
         msg_id = uuid.uuid4().hex
         try:
@@ -1015,8 +1127,8 @@ class SettingsHandler(BaseApiHandler):
             global_payload.pop("room_name", None)
         self.hub.config.update_from_client(global_payload)
 
-        # Refresh requester's cookie for this room's updated pin_tag
-        self.hub.grant_room_cookie(self, updated_room)
+        # Refresh requester's cookie/token for this room's updated pin_tag
+        token = self.hub.grant_room_cookie(self, updated_room)
 
         public = self._build_public_settings(updated_room)
         self.hub.broadcast_json(
@@ -1024,7 +1136,7 @@ class SettingsHandler(BaseApiHandler):
             room_id=updated_room.id,
         )
         self.hub.broadcast_rooms_updated()
-        self.write({"ok": True, "settings": public})
+        self.write({"ok": True, "settings": public, "auth_token": token})
 
 
 class SmsTestHandler(BaseApiHandler):
@@ -1064,8 +1176,7 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
             return
 
         pin = self.get_query_argument("pin", "")
-        cookie_val = self.get_cookie(AUTH_COOKIE_NAME, "")
-        auth_map = self.hub.decode_auth_cookie(cookie_val)
+        auth_map = self.hub.get_handler_auth_map(self)
         if not self.hub.is_room_authorized(room, auth_map=auth_map, query_pin=pin):
             self.write_message(
                 json.dumps(
@@ -1092,6 +1203,7 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
         effective_ip = (xff if raw_remote in {"127.0.0.1", "::1"} and xff else raw_remote).split("%")[0]
         is_local = effective_ip in local_ips
 
+        prev = self.hub.clients.get(self.client_id)
         session = ClientSession(
             client_id=self.client_id,
             name=self.sender_name,
@@ -1102,6 +1214,11 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
             is_local=is_local,
         )
         self.hub.clients[self.client_id] = session
+        if prev and prev.handler is not self:
+            try:
+                prev.handler.close(code=4409, reason="Replaced by newer connection")
+            except Exception:
+                pass
 
         speaker = self.hub.active_speakers.get(self.room_id)
         self.write_message(
@@ -1170,7 +1287,7 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
 
     def on_close(self) -> None:
         if self.client_id:
-            self.hub.unregister_client(self.client_id)
+            self.hub.unregister_client(self.client_id, expected_handler=self)
 
 
 def create_applications(hub: WalkieHub) -> tuple[tornado.web.Application, tornado.web.Application]:
@@ -1207,7 +1324,9 @@ def create_applications(hub: WalkieHub) -> tuple[tornado.web.Application, tornad
             (r"/api/settings", SettingsHandler, {"hub": hub}),
             (r"/api/sms/test", SmsTestHandler, {"hub": hub}),
             (r"/ws", WalkieWebSocketHandler, {"hub": hub}),
-        ]
+        ],
+        websocket_ping_interval=25,
+        websocket_ping_timeout=25,
     )
     return http_app, https_app
 

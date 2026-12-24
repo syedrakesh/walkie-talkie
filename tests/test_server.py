@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import ssl
 import tempfile
@@ -404,6 +405,107 @@ class WalkieServerIntegrationTests(tornado.testing.AsyncTestCase):
 
         ws_off.close()
         ws_kit.close()
+
+    @tornado.testing.gen_test
+    async def test_transcode_non_wav_clip_upload_via_ffmpeg(self) -> None:
+        import subprocess
+        import wave
+
+        wav_in = self.root / "in.wav"
+        mp4_in = self.root / "clip.mp4"
+        with wave.open(str(wav_in), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(48000)
+            wf.writeframes(b"\x10\x00" * 24000)
+        subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(wav_in), "-c:a", "aac", str(mp4_in)],
+            check=True,
+        )
+
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "home", "pin": "2468"},
+            )
+            r_clip = await client.post(
+                f"https://localhost:{self.https_port}/api/send-clip",
+                files={"audio": ("clip.mp4", mp4_in.read_bytes(), "audio/mp4")},
+                data={"room_id": "home", "sender_id": "iphone-1", "sender_name": "iPhone"},
+            )
+            self.assertEqual(r_clip.status_code, 200)
+            audio_url = r_clip.json()["message"]["audio_url"]
+            r_wav = await client.get(f"https://localhost:{self.https_port}{audio_url}")
+            self.assertEqual(r_wav.status_code, 200)
+            self.assertTrue(r_wav.content.startswith(b"RIFF"))
+
+    @tornado.testing.gen_test
+    async def test_four_concurrent_users_token_auth_and_stale_reconnect_guard(self) -> None:
+        # Obtain fallback auth_token (cookie-less clients / in-app WebViews)
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            r_auth = await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "home", "pin": "2468"},
+            )
+            self.assertEqual(r_auth.status_code, 200)
+            auth_token = r_auth.json().get("auth_token", "")
+            self.assertTrue(auth_token)
+
+        # Verify cookie-less HTTP requests succeed via X-Walkie-Auth
+        async with httpx.AsyncClient(verify=self.client_ssl) as cookieless:
+            r_msgs = await cookieless.get(
+                f"https://localhost:{self.https_port}/api/messages?room=home",
+                headers={"X-Walkie-Auth": auth_token},
+            )
+            self.assertEqual(r_msgs.status_code, 200)
+
+        # Connect 4 simultaneous WS peers (mixing pin and fallback ?token= auth)
+        urls = [
+            f"wss://localhost:{self.https_port}/ws?client_id=u1&name=User1&device=web&room=home&token={auth_token}",
+            f"wss://localhost:{self.https_port}/ws?client_id=u2&name=User2&device=ios&room=home&token={auth_token}",
+            f"wss://localhost:{self.https_port}/ws?client_id=u3&name=User3&device=ios&room=home&pin=2468",
+            f"wss://localhost:{self.https_port}/ws?client_id=u4&name=User4&device=web&room=home&token={auth_token}",
+        ]
+        conns = []
+        for u in urls:
+            c = await tornado.websocket.websocket_connect(
+                tornado.httpclient.HTTPRequest(u, ssl_options=self.client_ssl)
+            )
+            conns.append(c)
+            w = json.loads(await c.read_message())
+            self.assertEqual(w["type"], "welcome")
+
+        self.assertEqual(len(self.hub.list_online_clients("home")), 4)
+
+        # Broadcast live audio from u1 -> all 3 other peers receive live_start + binary PCM
+        await conns[0].write_message(json.dumps({"type": "live_start", "sample_rate": 24000}))
+        pcm = b"\x00\x01" * 512
+        await conns[0].write_message(pcm, binary=True)
+        for peer in conns[1:]:
+            got_start = False
+            got_pcm = False
+            for _ in range(10):
+                item = await peer.read_message()
+                if isinstance(item, bytes):
+                    self.assertEqual(item, pcm)
+                    got_pcm = True
+                    break
+                parsed = json.loads(item)
+                if parsed.get("type") == "live_start":
+                    got_start = True
+            self.assertTrue(got_start and got_pcm)
+
+        # Stale reconnect with same client_id=u4 closes old socket without removing new u4 session
+        c4_new = await tornado.websocket.websocket_connect(
+            tornado.httpclient.HTTPRequest(urls[3], ssl_options=self.client_ssl)
+        )
+        _ = json.loads(await c4_new.read_message())
+        await asyncio.sleep(0.05)
+        self.assertIn("u4", self.hub.clients)
+        self.assertEqual(len(self.hub.list_online_clients("home")), 4)
+
+        for c in conns[:3] + [c4_new]:
+            c.close()
 
 
 if __name__ == "__main__":

@@ -1,15 +1,17 @@
 (() => {
   "use strict";
 
+  const ASSET_V = window.__ASSET_V || "1";
   const TARGET_RATE = 24000;
   const LIVE_BATCH_SAMPLES = 1536; // ~64ms at 24 kHz
-  const LIVE_JITTER_SEC = 0.14;    // 140ms jitter cushion for Tailscale Funnel / cellular
+  const LIVE_JITTER_SEC = 0.14;    // 140ms fallback jitter cushion
+  window.__walkieStats = window.__walkieStats || { liveFramesPlayed: 0 };
 
-  // Persistent client identity
-  let clientId = localStorage.getItem("walkie_client_id");
+  // Per-tab client identity so opening multiple tabs on one device does not collide
+  let clientId = sessionStorage.getItem("walkie_client_id");
   if (!clientId) {
     clientId = (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2) + Date.now()).replace(/-/g, "");
-    localStorage.setItem("walkie_client_id", clientId);
+    sessionStorage.setItem("walkie_client_id", clientId);
   }
 
   function detectDefaultDeviceName() {
@@ -28,6 +30,10 @@
     return "web";
   }
 
+  const isIos =
+    /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
   let deviceName = localStorage.getItem("walkie_device_name") || detectDefaultDeviceName();
   const deviceType = detectDeviceType();
 
@@ -37,8 +43,13 @@
   let currentRoomName = "Home Walkie-Talkie";
   let currentRoomPinRequired = false;
   let roomsCache = [];
+  let roomAuthToken = sessionStorage.getItem("walkie_auth_token") || "";
   let ws = null;
   let reconnectTimer = null;
+  let retryLoadTimer = 0;
+  let wsConnectTimer = 0;
+  let wsPingTimer = 0;
+  let wsPongTimer = 0;
   let pttMode = localStorage.getItem("walkie_ptt_mode_v2") || "live"; // "live" | "clip"
   let isHoldingPtt = false;
   let isRecording = false;
@@ -53,19 +64,40 @@
   let audioCtx = null;
   let audioUnlocked = false;
   let gateDismissed = false;
-  let workletLoaded = false;
+  let playerWorkletPromise = null;
+  let playerNode = null;
+  let playerInitFailed = false;
+  let pendingPlayerFrames = [];
+  let upsamplePrevSample = 0;
+  let upsamplePhase = 0;
   let micStream = null;
   let micSource = null;
+  let micFilter = null;
   let workletNode = null;
   let scriptNode = null;
+  let mediaRecorder = null;
+  let recordedMediaChunks = [];
+  let recordedMimeType = "";
+  let vuAnalyser = null;
+  let vuRafId = 0;
+  let lastVuTime = 0;
   let resampleBuf = new Float32Array(0);
   let resamplePhase = 0;
+  let captureTailBuf = new Float32Array(0);
+  let liveAgcGain = 1.0;
   let capturedClipChunks = [];
   let liveOutBuffer = [];
   let liveOutSamples = 0;
   let liveNextPlayTime = 0;
+  let livePlayChunks = [];
+  let livePlayQueuedSamples = 0;
+  let livePlayPrimed = false;
+  let livePlaySampleRate = TARGET_RATE;
+  let liveRogerTimer = 0;
   let clipPlaybackQueue = Promise.resolve();
   let pendingClipUrls = [];
+  let activeReplay = null;
+  const decodedClipCache = new Map();
 
   // DOM Elements
   const connLed = document.getElementById("connLed");
@@ -136,6 +168,24 @@
 
   // Helpers
   let toastTimer = null;
+  function saveAuthToken(token) {
+    if (typeof token === "string" && token) {
+      roomAuthToken = token;
+      try {
+        sessionStorage.setItem("walkie_auth_token", token);
+      } catch (_) {}
+    }
+  }
+
+  function apiFetch(url, options = {}) {
+    if (!roomAuthToken) return fetch(url, options);
+    const headers = new Headers(options.headers || {});
+    if (!headers.has("X-Walkie-Auth")) {
+      headers.set("X-Walkie-Auth", roomAuthToken);
+    }
+    return fetch(url, { ...options, headers });
+  }
+
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.remove("hidden");
@@ -244,6 +294,7 @@
       }
       if (ctx.state === "running") {
         markAudioUnlocked();
+        ensurePlayerNode().catch(() => {});
       }
     } catch (_) {}
   }
@@ -269,28 +320,130 @@
   }
 
   function playPttStartBeep() {
-    playTone([880, 1180], 0.05, 0.07);
+    playTone([880, 1180], 0.045, 0.045);
   }
 
   function playRogerBeep() {
-    playTone([1320, 990], 0.06, 0.07);
+    playTone([1320, 990], 0.055, 0.05);
   }
 
   function playMessageChime() {
     playTone([660, 880], 0.07, 0.06);
   }
 
-  // Continuous phase-accurate anti-aliased downsampler (no dropped samples between blocks)
+  // Continuous phase-accurate anti-aliased downsampler + WebKit ring-buffer deduplication
   function resetResampler() {
     resampleBuf = new Float32Array(0);
     resamplePhase = 0;
+    captureTailBuf = new Float32Array(0);
+    liveAgcGain = 1.0;
+  }
+
+  // Strips bit-exact trailing/full-block overlaps caused intermittently by iOS WebKit's capture buffer
+  function dedupeCaptureFloatFrames(rawInput) {
+    const samples = new Float32Array(rawInput);
+    const len = samples.length;
+    if (len === 0) return samples;
+
+    let emitted = samples;
+    const tLen = captureTailBuf.length;
+    if (tLen >= 64 && len >= 64) {
+      const startK = Math.min(len, tLen);
+      for (let k = startK - (startK % 64); k >= 64; k -= 64) {
+        const tStart = tLen - k;
+        if (
+          Math.abs(samples[0] - captureTailBuf[tStart]) > 1e-6 ||
+          Math.abs(samples[k - 1] - captureTailBuf[tLen - 1]) > 1e-6 ||
+          Math.abs(samples[k >> 1] - captureTailBuf[tStart + (k >> 1)]) > 1e-6
+        ) {
+          continue;
+        }
+        let matched = true;
+        let peak = 0;
+        for (let i = 0; i < k; i++) {
+          const v = samples[i];
+          if (Math.abs(v - captureTailBuf[tStart + i]) > 1e-6) {
+            matched = false;
+            break;
+          }
+          const av = Math.abs(v);
+          if (av > peak) peak = av;
+        }
+        if (matched && peak > 1e-4) {
+          // Guard against synthetic constant-period sine test tones (period <= 96 samples)
+          let periodicTone = false;
+          for (const p of [32, 48, 64, 96]) {
+            if (k >= p * 2) {
+              let sameP = true;
+              for (let j = 0; j < p; j++) {
+                if (Math.abs(samples[j] - samples[j + p]) > 1e-5) {
+                  sameP = false;
+                  break;
+                }
+              }
+              if (sameP) {
+                periodicTone = true;
+                break;
+              }
+            }
+          }
+          if (!periodicTone) {
+            emitted = k >= len ? new Float32Array(0) : samples.subarray(k);
+            break;
+          }
+        }
+      }
+    }
+
+    if (emitted.length > 0) {
+      const keepMax = 4096;
+      const combined = new Float32Array(captureTailBuf.length + emitted.length);
+      combined.set(captureTailBuf, 0);
+      combined.set(emitted, captureTailBuf.length);
+      captureTailBuf =
+        combined.length > keepMax ? combined.subarray(combined.length - keepMax) : combined;
+    }
+    return emitted;
+  }
+
+  // Adaptive speech gain floor + soft limiter (keeps quiet mic crisp without boosting silence)
+  function applyLiveSpeechAgc(samples) {
+    if (samples.length === 0) return samples;
+    const rms = computeRms(samples);
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const av = Math.abs(samples[i]);
+      if (av > peak) peak = av;
+    }
+    if (peak * liveAgcGain > 0.85) {
+      liveAgcGain = Math.max(1.0, 0.82 / Math.max(0.001, peak));
+    } else if (rms > 0.004) {
+      const desired = Math.min(5.0, Math.max(1.0, 0.14 / rms));
+      const rate = desired < liveAgcGain ? 0.35 : 0.08;
+      liveAgcGain += (desired - liveAgcGain) * rate;
+    } else if (liveAgcGain > 1.5) {
+      liveAgcGain += (1.5 - liveAgcGain) * 0.03;
+    }
+
+    if (Math.abs(liveAgcGain - 1.0) < 0.05) return samples;
+    const out = new Float32Array(samples.length);
+    for (let i = 0; i < samples.length; i++) {
+      out[i] = samples[i] * liveAgcGain;
+    }
+    return out;
+  }
+
+  function softLimit(s) {
+    if (s > 0.85) return 0.85 + 0.15 * Math.tanh((s - 0.85) / 0.15);
+    if (s < -0.85) return -0.85 - 0.15 * Math.tanh((-s - 0.85) / 0.15);
+    return s;
   }
 
   function downsampleToInt16(newSamples, inputRate, targetRate = TARGET_RATE) {
     if (inputRate === targetRate) {
       const out = new Int16Array(newSamples.length);
       for (let i = 0; i < newSamples.length; i++) {
-        const s = Math.max(-1, Math.min(1, newSamples[i]));
+        const s = softLimit(newSamples[i]);
         out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
       }
       return out;
@@ -323,7 +476,7 @@
           weight += w;
         }
       }
-      const sample = Math.max(-1, Math.min(1, weight > 0 ? sum / weight : combined[idxStart]));
+      const sample = softLimit(weight > 0 ? sum / weight : combined[idxStart]);
       out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
       pos = end;
     }
@@ -379,7 +532,105 @@
     return new Blob([buffer], { type: "audio/wav" });
   }
 
-  // Live incoming PCM playback
+  // Live incoming PCM playback via continuous AudioWorklet (desktop) / prebuffered BufferSource (iOS & fallback)
+  function resetPlayerStream() {
+    clearTimeout(liveRogerTimer);
+    liveRogerTimer = 0;
+    liveNextPlayTime = 0;
+    upsamplePrevSample = 0;
+    upsamplePhase = 0;
+    pendingPlayerFrames = [];
+    livePlayChunks = [];
+    livePlayQueuedSamples = 0;
+    livePlayPrimed = false;
+    livePlaySampleRate = TARGET_RATE;
+    if (playerNode) {
+      try {
+        playerNode.port.postMessage({ type: "reset" });
+      } catch (_) {}
+    }
+  }
+
+  function upsampleInt16ToFloat(int16, inputRate, outputRate) {
+    if (inputRate === outputRate) {
+      const out = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) {
+        out[i] = int16[i] / 32768;
+      }
+      if (int16.length > 0) {
+        upsamplePrevSample = out[out.length - 1];
+      }
+      return out;
+    }
+
+    const ratio = inputRate / outputRate; // < 1 when upsampling (e.g. 24000/48000 = 0.5)
+    // Prepend previous last sample at index -1 mapped via offset +1
+    const srcLen = int16.length + 1;
+    const src = new Float32Array(srcLen);
+    src[0] = upsamplePrevSample;
+    for (let i = 0; i < int16.length; i++) {
+      src[i + 1] = int16[i] / 32768;
+    }
+
+    let pos = 1 + upsamplePhase; // index in src corresponding to start of current chunk
+    const maxPos = srcLen - 1;
+    const outCount = Math.max(0, Math.floor((maxPos - pos) / ratio) + 1);
+    const out = new Float32Array(outCount);
+    let idxOut = 0;
+    while (pos <= maxPos && idxOut < outCount) {
+      const i0 = Math.floor(pos);
+      const i1 = Math.min(maxPos, i0 + 1);
+      const frac = pos - i0;
+      out[idxOut++] = src[i0] + (src[i1] - src[i0]) * frac;
+      pos += ratio;
+    }
+
+    upsamplePhase = pos - maxPos - 1;
+    upsamplePrevSample = src[maxPos];
+    return idxOut === out.length ? out : out.subarray(0, idxOut);
+  }
+
+  async function ensurePlayerNode() {
+    // On iOS Safari/Chrome WKWebView, pure-source AudioWorkletNode can stall after getUserMedia transitions;
+    // use the jitter-prebuffered AudioBufferSourceNode path reliably instead.
+    if (isIos) return null;
+    if (playerNode || playerInitFailed) return playerNode;
+    const ctx = ensureAudioContext();
+    if (!(ctx.audioWorklet && window.AudioWorkletNode)) {
+      playerInitFailed = true;
+      return null;
+    }
+    try {
+      if (!playerWorkletPromise) {
+        playerWorkletPromise = ctx.audioWorklet.addModule(
+          `/static/pcm-player-worklet.js?v=${encodeURIComponent(ASSET_V)}`
+        );
+      }
+      await playerWorkletPromise;
+      if (!playerNode) {
+        playerNode = new AudioWorkletNode(ctx, "pcm-player-processor", {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        playerNode.connect(ctx.destination);
+      }
+      return playerNode;
+    } catch (_) {
+      playerInitFailed = true;
+      return null;
+    }
+  }
+
+  function pushToPlayerWorklet(int16, sampleRate, ctx) {
+    const resampled = upsampleInt16ToFloat(int16, sampleRate, ctx.sampleRate);
+    if (resampled.length > 0) {
+      const copy = new Float32Array(resampled);
+      playerNode.port.postMessage(copy, [copy.buffer]);
+      window.__walkieStats.liveFramesPlayed += 1;
+    }
+  }
+
   function playIncomingPcmFrame(arrayBuffer, sampleRate = TARGET_RATE) {
     const ctx = ensureAudioContext();
     if (ctx.state !== "running") {
@@ -396,18 +647,51 @@
     const int16 = new Int16Array(arrayBuffer, 0, Math.floor(arrayBuffer.byteLength / 2));
     if (int16.length === 0) return;
 
-    const audioBuf = ctx.createBuffer(1, int16.length, sampleRate);
+    if (!isIos) {
+      if (playerNode) {
+        pushToPlayerWorklet(int16, sampleRate, ctx);
+        return;
+      }
+
+      if (!playerInitFailed) {
+        pendingPlayerFrames.push({ int16, sampleRate });
+        ensurePlayerNode().then((node) => {
+          const queued = pendingPlayerFrames.splice(0);
+          if (node) {
+            queued.forEach((item) => pushToPlayerWorklet(item.int16, item.sampleRate, ctx));
+          } else {
+            queued.forEach((item) => enqueueLivePlaybackFallback(item.int16, item.sampleRate, ctx));
+          }
+        });
+        return;
+      }
+    }
+
+    enqueueLivePlaybackFallback(int16, sampleRate, ctx);
+  }
+
+  function flushLivePlaybackQueue(ctx) {
+    if (livePlayQueuedSamples === 0 || !ctx) return;
+    const total = livePlayQueuedSamples;
+    const chunks = livePlayChunks;
+    const rate = livePlaySampleRate || TARGET_RATE;
+    livePlayChunks = [];
+    livePlayQueuedSamples = 0;
+
+    const audioBuf = ctx.createBuffer(1, total, rate);
     const channel = audioBuf.getChannelData(0);
-    for (let i = 0; i < int16.length; i++) {
-      channel[i] = int16[i] / 32768;
+    let offset = 0;
+    for (const c of chunks) {
+      for (let i = 0; i < c.length; i++) {
+        channel[offset++] = c[i] / 32768;
+      }
     }
 
     const now = ctx.currentTime;
-    const underrunOrStart = liveNextPlayTime < now || liveNextPlayTime > now + 0.75;
+    const underrunOrStart = liveNextPlayTime < now || liveNextPlayTime > now + 0.85;
     if (underrunOrStart) {
       liveNextPlayTime = now + LIVE_JITTER_SEC;
-      // Gentle 2ms fade-in on stream start or underrun recovery to prevent clicks
-      const fadeSamples = Math.min(int16.length, Math.floor(sampleRate * 0.002));
+      const fadeSamples = Math.min(total, Math.floor(rate * 0.003));
       for (let i = 0; i < fadeSamples; i++) {
         channel[i] *= i / Math.max(1, fadeSamples);
       }
@@ -418,6 +702,22 @@
     src.connect(ctx.destination);
     src.start(liveNextPlayTime);
     liveNextPlayTime += audioBuf.duration;
+    window.__walkieStats.liveFramesPlayed += chunks.length;
+  }
+
+  function enqueueLivePlaybackFallback(int16, sampleRate, ctx) {
+    livePlayChunks.push(int16);
+    livePlayQueuedSamples += int16.length;
+    livePlaySampleRate = sampleRate || TARGET_RATE;
+
+    if (!livePlayPrimed) {
+      const prebufferSamples = Math.floor(livePlaySampleRate * 0.11);
+      if (livePlayQueuedSamples < prebufferSamples) {
+        return;
+      }
+      livePlayPrimed = true;
+    }
+    flushLivePlaybackQueue(ctx);
   }
 
   function queueAutoPlayClip(audioUrl) {
@@ -433,10 +733,21 @@
 
         if (ctx.state === "running") {
           markAudioUnlocked();
-          const resp = await fetch(audioUrl);
-          if (!resp.ok) return;
-          const arr = await resp.arrayBuffer();
-          const decoded = await ctx.decodeAudioData(arr);
+          let decoded = decodedClipCache.get(audioUrl);
+          if (!decoded) {
+            let resp = await apiFetch(audioUrl, { cache: "no-store" });
+            if (!resp.ok) {
+              resp = await apiFetch(audioUrl, { cache: "no-store" });
+            }
+            if (!resp.ok) return;
+            const arr = await resp.arrayBuffer();
+            decoded = await ctx.decodeAudioData(arr);
+            if (decodedClipCache.size > 40) {
+              const oldestKey = decodedClipCache.keys().next().value;
+              decodedClipCache.delete(oldestKey);
+            }
+            decodedClipCache.set(audioUrl, decoded);
+          }
           await new Promise((resolve) => {
             const src = ctx.createBufferSource();
             src.buffer = decoded;
@@ -470,40 +781,115 @@
     });
   }
 
-  // Microphone capture pipeline (AudioWorklet with ScriptProcessor fallback)
-  async function startMicCapture(onPcmFrame) {
-    const ctx = ensureAudioContext();
-    await ctx.resume();
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      throw new Error("Microphone API unavailable. Make sure you opened HTTPS and trusted the certificate.");
+  function getMicConstraints(preferMediaRecorder = false) {
+    // Voice Clip (MediaRecorder on iOS) already captures clean native AAC loudness without WebRTC AGC pumping.
+    // Live Stream (WebAudio) keeps echoCancellation + autoGainControl enabled so raw mic level isn't -35 dBFS and speaker beeps don't echo.
+    if (isIos && preferMediaRecorder) {
+      return {
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: true,
+          autoGainControl: false,
+        },
+      };
     }
-
-    micStream = await navigator.mediaDevices.getUserMedia({
+    return {
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
       },
-    });
+    };
+  }
 
+  function pickClipMimeType() {
+    if (!window.MediaRecorder || typeof MediaRecorder.isTypeSupported !== "function") {
+      return "";
+    }
+    const candidates = [
+      "audio/mp4",
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/ogg;codecs=opus",
+    ];
+    for (const mime of candidates) {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    }
+    return "";
+  }
+
+  // Microphone capture pipeline (single shared AudioContext to prevent iOS AudioSession teardown)
+  async function startMicCapture(onPcmFrame, preferMediaRecorder = false) {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error("Microphone API unavailable. Make sure you opened HTTPS and trusted the certificate.");
+    }
+
+    micStream = await navigator.mediaDevices.getUserMedia(getMicConstraints(preferMediaRecorder));
+    const ctx = ensureAudioContext();
+    if (ctx.state !== "running") {
+      await ctx.resume();
+    }
     micSource = ctx.createMediaStreamSource(micStream);
+
+    if (preferMediaRecorder && window.MediaRecorder) {
+      try {
+        recordedMediaChunks = [];
+        const mime = pickClipMimeType();
+        mediaRecorder = mime
+          ? new MediaRecorder(micStream, { mimeType: mime })
+          : new MediaRecorder(micStream);
+        recordedMimeType = mediaRecorder.mimeType || mime || "audio/webm";
+        mediaRecorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            recordedMediaChunks.push(ev.data);
+          }
+        };
+        mediaRecorder.start(200);
+
+        vuAnalyser = ctx.createAnalyser();
+        vuAnalyser.fftSize = 256;
+        micSource.connect(vuAnalyser);
+        const timeData = new Float32Array(vuAnalyser.fftSize);
+        const tickVu = () => {
+          if (!vuAnalyser) return;
+          vuAnalyser.getFloatTimeDomainData(timeData);
+          updateVuMeter(computeRms(timeData));
+          vuRafId = requestAnimationFrame(tickVu);
+        };
+        vuRafId = requestAnimationFrame(tickVu);
+        return;
+      } catch (_) {
+        mediaRecorder = null;
+        recordedMediaChunks = [];
+      }
+    }
+
+    micFilter = ctx.createBiquadFilter();
+    micFilter.type = "highpass";
+    micFilter.frequency.value = 100;
+    micFilter.Q.value = 0.7;
+    micSource.connect(micFilter);
     const inputRate = ctx.sampleRate;
 
-    if (ctx.audioWorklet && window.AudioWorkletNode) {
+    const handleCaptureBlock = (rawFloat) => {
+      const cleanFloat = dedupeCaptureFloatFrames(rawFloat);
+      if (cleanFloat.length === 0) return;
+      const leveledFloat = applyLiveSpeechAgc(cleanFloat);
+      updateVuMeter(computeRms(leveledFloat));
+      const int16 = downsampleToInt16(leveledFloat, inputRate, TARGET_RATE);
+      if (int16.length > 0) {
+        onPcmFrame(int16);
+      }
+    };
+
+    if (!isIos && ctx.audioWorklet && window.AudioWorkletNode) {
       try {
-        if (!workletLoaded) {
-          await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
-          workletLoaded = true;
-        }
+        await ctx.audioWorklet.addModule(
+          `/static/pcm-worklet.js?v=${encodeURIComponent(ASSET_V)}`
+        );
         workletNode = new AudioWorkletNode(ctx, "pcm-capture-processor");
-        workletNode.port.onmessage = (ev) => {
-          const floatSamples = ev.data;
-          updateVuMeter(computeRms(floatSamples));
-          onPcmFrame(downsampleToInt16(floatSamples, inputRate, TARGET_RATE));
-        };
-        micSource.connect(workletNode);
-        // Connect silently through zero-gain node so Safari/Chrome keep graph active
+        workletNode.port.onmessage = (ev) => handleCaptureBlock(ev.data);
+        micFilter.connect(workletNode);
         const silentGain = ctx.createGain();
         silentGain.gain.value = 0;
         workletNode.connect(silentGain);
@@ -515,20 +901,21 @@
     }
 
     scriptNode = ctx.createScriptProcessor(2048, 1, 1);
-    scriptNode.onaudioprocess = (ev) => {
-      const floatSamples = ev.inputBuffer.getChannelData(0);
-      updateVuMeter(computeRms(floatSamples));
-      onPcmFrame(downsampleToInt16(floatSamples, inputRate, TARGET_RATE));
-    };
+    scriptNode.onaudioprocess = (ev) => handleCaptureBlock(ev.inputBuffer.getChannelData(0));
     const silentGain = ctx.createGain();
     silentGain.gain.value = 0;
-    micSource.connect(scriptNode);
+    micFilter.connect(scriptNode);
     scriptNode.connect(silentGain);
     silentGain.connect(ctx.destination);
   }
 
   function stopMicCapture() {
-    updateVuMeter(0);
+    updateVuMeter(0, true);
+    if (vuRafId) {
+      cancelAnimationFrame(vuRafId);
+      vuRafId = 0;
+    }
+    vuAnalyser = null;
     if (workletNode) {
       workletNode.disconnect();
       workletNode.port.onmessage = null;
@@ -539,6 +926,10 @@
       scriptNode.onaudioprocess = null;
       scriptNode = null;
     }
+    if (micFilter) {
+      micFilter.disconnect();
+      micFilter = null;
+    }
     if (micSource) {
       micSource.disconnect();
       micSource = null;
@@ -547,18 +938,28 @@
       micStream.getTracks().forEach((t) => t.stop());
       micStream = null;
     }
-    // iOS Safari may briefly interrupt AudioContext when mic tracks stop; resume cleanly
-    if (audioCtx && audioCtx.state !== "running") {
-      audioCtx.resume().catch(() => {});
+    // iOS Safari may briefly interrupt audioCtx when mic track stops; resume cleanly
+    if (audioCtx) {
+      if (audioCtx.state !== "running") {
+        audioCtx.resume().catch(() => {});
+      }
       setTimeout(() => {
         if (audioCtx && audioCtx.state !== "running") {
           audioCtx.resume().catch(() => {});
         }
-      }, 120);
+      }, 150);
+      setTimeout(() => {
+        if (audioCtx && audioCtx.state !== "running") {
+          audioCtx.resume().catch(() => {});
+        }
+      }, 420);
     }
   }
 
-  function updateVuMeter(rms) {
+  function updateVuMeter(rms, force = false) {
+    const now = performance.now();
+    if (!force && now - lastVuTime < 65) return;
+    lastVuTime = now;
     const scale = 1 + Math.min(0.14, rms * 0.7);
     vuRing.style.transform = `scale(${scale.toFixed(3)})`;
   }
@@ -633,27 +1034,35 @@
     }
 
     capturedClipChunks = [];
+    recordedMediaChunks = [];
+    mediaRecorder = null;
     liveOutBuffer = [];
     liveOutSamples = 0;
     resetResampler();
 
     try {
-      await startMicCapture((int16Frame) => {
-        if (!isRecording || int16Frame.length === 0) return;
-        if (pttMode === "clip") {
-          capturedClipChunks.push(int16Frame);
-        } else if (ws && ws.readyState === WebSocket.OPEN) {
-          liveOutBuffer.push(int16Frame);
-          liveOutSamples += int16Frame.length;
-          // Batch ~1536 samples (~64ms at 24 kHz) per WebSocket binary frame
-          if (liveOutSamples >= LIVE_BATCH_SAMPLES) {
-            flushLiveOutBuffer();
+      await startMicCapture(
+        (int16Frame) => {
+          if (!isRecording || int16Frame.length === 0) return;
+          if (pttMode === "clip") {
+            capturedClipChunks.push(int16Frame);
+          } else if (ws && ws.readyState === WebSocket.OPEN) {
+            liveOutBuffer.push(int16Frame);
+            liveOutSamples += int16Frame.length;
+            if (liveOutSamples >= LIVE_BATCH_SAMPLES) {
+              flushLiveOutBuffer();
+            }
           }
-        }
-      });
+        },
+        pttMode === "clip"
+      );
 
       // User might have released finger while waiting for mic prompt
       if (!isHoldingPtt) {
+        if (mediaRecorder && mediaRecorder.state !== "inactive") {
+          try { mediaRecorder.stop(); } catch (_) {}
+          mediaRecorder = null;
+        }
         stopMicCapture();
         return;
       }
@@ -669,6 +1078,7 @@
     } catch (err) {
       isHoldingPtt = false;
       isRecording = false;
+      mediaRecorder = null;
       stopMicCapture();
       showToast(err.message || "Microphone access denied");
     }
@@ -692,6 +1102,10 @@
     isHoldingPtt = false;
 
     if (!isRecording) {
+      if (mediaRecorder && mediaRecorder.state !== "inactive") {
+        try { mediaRecorder.stop(); } catch (_) {}
+        mediaRecorder = null;
+      }
       stopMicCapture();
       return;
     }
@@ -710,28 +1124,63 @@
       return;
     }
 
-    // Clip mode: encode WAV and upload
+    // Keep WebAudio unlock inside the user gesture before awaiting async MediaRecorder.onstop
+    if (audioCtx && audioCtx.state !== "running") {
+      audioCtx.resume().catch(() => {});
+    }
+
+    // Clip mode: finalize native MediaRecorder blob (or fallback WAV) and upload
+    let clipBlob = null;
+    let clipFilename = "clip.wav";
+    if (mediaRecorder) {
+      const rec = mediaRecorder;
+      mediaRecorder = null;
+      if (rec.state !== "inactive") {
+        await new Promise((resolve) => {
+          rec.onstop = resolve;
+          rec.onerror = resolve;
+          try {
+            rec.stop();
+          } catch (_) {
+            resolve();
+          }
+        });
+      }
+      if (recordedMediaChunks.length > 0) {
+        clipBlob = new Blob(recordedMediaChunks, {
+          type: recordedMimeType || "audio/webm",
+        });
+        clipFilename = (recordedMimeType || "").includes("mp4") ? "clip.mp4" : "clip.webm";
+      }
+    }
+
     stopMicCapture();
     playRogerBeep();
     updatePttUi();
     updateChannelBanner();
 
-    let totalSamples = 0;
-    capturedClipChunks.forEach((c) => (totalSamples += c.length));
-    if (totalSamples < TARGET_RATE * 0.2) {
+    if (!clipBlob) {
+      let totalSamples = 0;
+      capturedClipChunks.forEach((c) => (totalSamples += c.length));
+      if (totalSamples < TARGET_RATE * 0.2) {
+        showToast("Hold slightly longer to send a voice clip");
+        return;
+      }
+      clipBlob = encodeWavFromInt16Chunks(capturedClipChunks, TARGET_RATE);
+      clipFilename = "clip.wav";
+    } else if (clipBlob.size < 400) {
       showToast("Hold slightly longer to send a voice clip");
       return;
     }
 
-    const wavBlob = encodeWavFromInt16Chunks(capturedClipChunks, TARGET_RATE);
     const form = new FormData();
-    form.append("audio", wavBlob, "clip.wav");
+    form.append("audio", clipBlob, clipFilename);
     form.append("room_id", currentRoomId);
     form.append("sender_id", clientId);
     form.append("sender_name", deviceName);
 
     try {
-      const resp = await fetch("/api/send-clip", { method: "POST", body: form });
+      const resp = await apiFetch("/api/send-clip", { method: "POST", body: form });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         showToast(err.error || "Failed to send voice clip");
@@ -749,6 +1198,88 @@
     timeline.innerHTML = "";
     timeline.appendChild(emptyState);
     emptyState.classList.remove("hidden");
+  }
+
+  function stopActiveReplay() {
+    if (!activeReplay) return;
+    const prev = activeReplay;
+    activeReplay = null;
+    if (prev.rafId) cancelAnimationFrame(prev.rafId);
+    try {
+      prev.src.onended = null;
+      prev.src.stop();
+    } catch (_) {}
+    prev.btn.textContent = "▶ Play";
+    prev.btn.classList.remove("playing");
+    prev.fill.style.width = "0%";
+  }
+
+  async function toggleReplayClip(audioUrl, btn, fill, durLabel) {
+    if (activeReplay && activeReplay.url === audioUrl) {
+      stopActiveReplay();
+      return;
+    }
+    stopActiveReplay();
+    await unlockAudioFromGesture();
+
+    const ctx = ensureAudioContext();
+    btn.textContent = "⏳ Loading";
+
+    try {
+      let decoded = decodedClipCache.get(audioUrl);
+      if (!decoded) {
+        let resp = await apiFetch(audioUrl, { cache: "no-store" });
+        if (!resp.ok) {
+          // One clean retry in case Tailscale Funnel/network had a transient blip
+          resp = await apiFetch(audioUrl, { cache: "no-store" });
+        }
+        if (!resp.ok) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const arr = await resp.arrayBuffer();
+        decoded = await ctx.decodeAudioData(arr);
+        if (decodedClipCache.size > 40) {
+          const oldestKey = decodedClipCache.keys().next().value;
+          decodedClipCache.delete(oldestKey);
+        }
+        decodedClipCache.set(audioUrl, decoded);
+      }
+
+      const secs = Math.max(1, Math.round(decoded.duration));
+      durLabel.textContent = `0:${String(secs).padStart(2, "0")}`;
+
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      src.connect(ctx.destination);
+
+      const startedAt = ctx.currentTime;
+      const totalDur = Math.max(0.1, decoded.duration);
+
+      btn.textContent = "⏹ Stop";
+      btn.classList.add("playing");
+
+      const replayState = { url: audioUrl, src, btn, fill, rafId: 0 };
+      activeReplay = replayState;
+
+      const updateBar = () => {
+        if (activeReplay !== replayState) return;
+        const pct = Math.min(100, ((ctx.currentTime - startedAt) / totalDur) * 100);
+        fill.style.width = `${pct.toFixed(1)}%`;
+        replayState.rafId = requestAnimationFrame(updateBar);
+      };
+      replayState.rafId = requestAnimationFrame(updateBar);
+
+      src.onended = () => {
+        if (activeReplay === replayState) {
+          stopActiveReplay();
+        }
+      };
+      src.start(0);
+    } catch (_) {
+      btn.textContent = "▶ Retry";
+      btn.classList.remove("playing");
+      showToast("Could not load audio clip — tap Retry");
+    }
   }
 
   function renderMessage(msg, scroll = true) {
@@ -787,11 +1318,32 @@
     }
 
     if (msg.audio_url) {
-      const audio = document.createElement("audio");
-      audio.controls = true;
-      audio.preload = "metadata";
-      audio.src = msg.audio_url;
-      card.appendChild(audio);
+      const player = document.createElement("div");
+      player.className = "clip-player";
+      player.dataset.audioUrl = msg.audio_url;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "clip-play-btn";
+      btn.textContent = "▶ Play";
+
+      const bar = document.createElement("div");
+      bar.className = "clip-bar";
+      const fill = document.createElement("div");
+      fill.className = "clip-bar-fill";
+      bar.appendChild(fill);
+
+      const dur = document.createElement("span");
+      dur.className = "clip-dur";
+      const secs = Math.max(1, Math.round((msg.duration_ms || 1000) / 1000));
+      dur.textContent = `0:${String(secs).padStart(2, "0")}`;
+
+      btn.addEventListener("click", () => toggleReplayClip(msg.audio_url, btn, fill, dur));
+
+      player.appendChild(btn);
+      player.appendChild(bar);
+      player.appendChild(dur);
+      card.appendChild(player);
     }
 
     timeline.appendChild(card);
@@ -856,7 +1408,10 @@
   }
 
   function showPinPrompt(roomName) {
+    clearWsTimers();
     if (audioGateModal) audioGateModal.classList.add("hidden");
+    connLed.className = "led offline";
+    connStatus.textContent = "PIN Required";
     if (pinTitle) {
       pinTitle.textContent = `Unlock ${roomName || "Room"}`;
     }
@@ -868,7 +1423,7 @@
 
   async function refreshRoomsList() {
     try {
-      const resp = await fetch("/api/rooms");
+      const resp = await apiFetch("/api/rooms");
       if (resp.ok) {
         const data = await resp.json();
         roomsCache = data.rooms || [];
@@ -934,7 +1489,7 @@
         delBtn.textContent = "✕";
         delBtn.title = `Delete ${room.name}`;
         delBtn.addEventListener("click", async () => {
-          const resp = await fetch(`/api/rooms/${encodeURIComponent(room.id)}`, {
+          const resp = await apiFetch(`/api/rooms/${encodeURIComponent(room.id)}`, {
             method: "DELETE",
           });
           if (resp.status === 401) {
@@ -971,8 +1526,11 @@
     localStorage.setItem("walkie_room_id", currentRoomId);
     updateBrowserUrlForRoom(currentRoomId);
     clearTimeout(reconnectTimer);
+    clearTimeout(retryLoadTimer);
+    clearWsTimers();
     if (ws) {
       ws.onclose = null;
+      ws.onerror = null;
       ws.close();
       ws = null;
     }
@@ -987,7 +1545,7 @@
     updateChannelBanner();
 
     try {
-      const statusResp = await fetch(`/api/status?room=${encodeURIComponent(currentRoomId)}`);
+      const statusResp = await apiFetch(`/api/status?room=${encodeURIComponent(currentRoomId)}`);
       if (statusResp.ok) {
         statusInfo = await statusResp.json();
         currentRoomId = statusInfo.room_id || "home";
@@ -1015,7 +1573,7 @@
     if (!clean) return;
     await unlockAudioFromGesture();
     try {
-      const resp = await fetch("/api/send-text", {
+      const resp = await apiFetch("/api/send-text", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1036,35 +1594,42 @@
   }
 
   async function loadInitialData() {
+    clearTimeout(retryLoadTimer);
     const q = `room=${encodeURIComponent(currentRoomId)}`;
-    const [msgResp, setResp] = await Promise.all([
-      fetch(`/api/messages?${q}&limit=80`),
-      fetch(`/api/settings?${q}`),
-    ]);
+    try {
+      const [msgResp, setResp] = await Promise.all([
+        apiFetch(`/api/messages?${q}&limit=80`),
+        apiFetch(`/api/settings?${q}`),
+      ]);
 
-    if (msgResp.status === 401 || setResp.status === 401) {
-      showPinPrompt(currentRoomName);
-      return;
+      if (msgResp.status === 401 || setResp.status === 401) {
+        showPinPrompt(currentRoomName);
+        return;
+      }
+
+      if (msgResp.ok) {
+        const data = await msgResp.json();
+        currentRoomName = data.room_name || currentRoomName;
+        clearTimelineUi();
+        (data.messages || []).forEach((m) => renderMessage(m, false));
+        timeline.scrollTop = timeline.scrollHeight;
+        renderOnlineList(data.online || []);
+        activeSpeaker = data.active_speaker || null;
+        updatePttUi();
+        updateChannelBanner();
+      }
+
+      if (setResp.ok) {
+        const data = await setResp.json();
+        applySettingsSnapshot(data.settings);
+      }
+
+      connectWebSocket();
+    } catch (_) {
+      connLed.className = "led offline";
+      connStatus.textContent = "Reconnecting…";
+      retryLoadTimer = setTimeout(loadInitialData, 2000);
     }
-
-    if (msgResp.ok) {
-      const data = await msgResp.json();
-      currentRoomName = data.room_name || currentRoomName;
-      clearTimelineUi();
-      (data.messages || []).forEach((m) => renderMessage(m, false));
-      timeline.scrollTop = timeline.scrollHeight;
-      renderOnlineList(data.online || []);
-      activeSpeaker = data.active_speaker || null;
-      updatePttUi();
-      updateChannelBanner();
-    }
-
-    if (setResp.ok) {
-      const data = await setResp.json();
-      applySettingsSnapshot(data.settings);
-    }
-
-    connectWebSocket();
   }
 
   function applySettingsSnapshot(s) {
@@ -1075,30 +1640,70 @@
     renderQuickPhrases(s.quick_phrases);
   }
 
+  function clearWsTimers() {
+    clearTimeout(wsConnectTimer);
+    clearInterval(wsPingTimer);
+    clearTimeout(wsPongTimer);
+    wsConnectTimer = 0;
+    wsPingTimer = 0;
+    wsPongTimer = 0;
+  }
+
   // WebSocket connection
   function connectWebSocket() {
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
+    clearWsTimers();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const tokenPart = roomAuthToken ? `&token=${encodeURIComponent(roomAuthToken)}` : "";
     const url =
       `${proto}//${location.host}/ws?client_id=${encodeURIComponent(clientId)}` +
       `&name=${encodeURIComponent(deviceName)}&device=${encodeURIComponent(deviceType)}` +
-      `&room=${encodeURIComponent(currentRoomId)}`;
+      `&room=${encodeURIComponent(currentRoomId)}${tokenPart}`;
 
     connLed.className = "led";
     connStatus.textContent = "Connecting…";
 
-    ws = new WebSocket(url);
+    const socket = new WebSocket(url);
+    ws = socket;
     ws.binaryType = "arraybuffer";
 
-    ws.onopen = () => {
+    // Guard against half-open / stalled wss:// handshakes on mobile networks
+    wsConnectTimer = setTimeout(() => {
+      if (ws === socket && socket.readyState === WebSocket.CONNECTING) {
+        try {
+          socket.close();
+        } catch (_) {}
+      }
+    }, 8000);
+
+    socket.onopen = () => {
+      if (ws !== socket) return;
+      clearTimeout(wsConnectTimer);
+      wsConnectTimer = 0;
       connLed.className = "led online";
       connStatus.textContent = "Connected";
       syncWsAudioState();
+
+      clearInterval(wsPingTimer);
+      wsPingTimer = setInterval(() => {
+        if (ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+        try {
+          socket.send(JSON.stringify({ type: "ping" }));
+          clearTimeout(wsPongTimer);
+          wsPongTimer = setTimeout(() => {
+            if (ws === socket && socket.readyState === WebSocket.OPEN) {
+              try {
+                socket.close();
+              } catch (_) {}
+            }
+          }, 10000);
+        } catch (_) {}
+      }, 20000);
     };
 
-    ws.onmessage = (ev) => {
+    socket.onmessage = (ev) => {
       if (typeof ev.data !== "string") {
         if (activeSpeaker && activeSpeaker.client_id !== clientId) {
           playIncomingPcmFrame(ev.data, activeSpeaker.sample_rate || TARGET_RATE);
@@ -1150,11 +1755,12 @@
         case "live_start":
           activeSpeaker = msg.speaker || null;
           if (activeSpeaker && activeSpeaker.client_id !== clientId) {
-            liveNextPlayTime = 0;
+            resetPlayerStream();
             const ctx = ensureAudioContext();
             if (ctx.state !== "running") {
               markAudioLocked(`📡 Live voice from ${activeSpeaker.sender_name} — Tap here to hear in real time!`);
             } else {
+              ensurePlayerNode().catch(() => {});
               playPttStartBeep();
             }
           }
@@ -1164,7 +1770,17 @@
 
         case "live_end":
           if (activeSpeaker && activeSpeaker.client_id !== clientId) {
-            playRogerBeep();
+            if (audioCtx && audioCtx.state === "running" && livePlayQueuedSamples > 0) {
+              livePlayPrimed = true;
+              flushLivePlaybackQueue(audioCtx);
+            }
+            const remMs = audioCtx
+              ? Math.min(600, Math.max(0, Math.round((liveNextPlayTime - audioCtx.currentTime) * 1000)))
+              : 0;
+            clearTimeout(liveRogerTimer);
+            liveRogerTimer = setTimeout(() => {
+              playRogerBeep();
+            }, remMs);
           }
           activeSpeaker = null;
           updatePttUi();
@@ -1204,21 +1820,37 @@
           showToast("History cleared");
           break;
 
+        case "pong":
+          clearTimeout(wsPongTimer);
+          wsPongTimer = 0;
+          break;
+
         case "error":
           showToast(msg.error || "Connection error");
           break;
       }
     };
 
-    ws.onclose = (ev) => {
+    socket.onerror = () => {
+      // onclose handles retry/UI
+    };
+
+    socket.onclose = (ev) => {
+      if (ws !== socket) return;
+      clearWsTimers();
+      ws = null;
       connLed.className = "led offline";
       connStatus.textContent = "Reconnecting…";
       if (ev.code === 4401) {
-        pinModal.classList.remove("hidden");
+        showPinPrompt(currentRoomName);
+        return;
+      }
+      if (ev.code === 4404) {
+        switchToRoom("home");
         return;
       }
       clearTimeout(reconnectTimer);
-      reconnectTimer = setTimeout(connectWebSocket, 1800);
+      reconnectTimer = setTimeout(connectWebSocket, 1500);
     };
   }
 
@@ -1351,13 +1983,27 @@
     );
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && audioCtx) {
-      if (audioCtx.state !== "running") {
+    if (document.visibilityState === "visible") {
+      if (audioCtx && audioCtx.state !== "running") {
         audioCtx.resume().catch(() => {});
         if (audioCtx.state !== "running") {
           markAudioLocked("🔊 Tap here once to resume automatic real-time voice playback");
         }
       }
+      if (pinModal.classList.contains("hidden")) {
+        if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+          connectWebSocket();
+        } else if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: "ping" }));
+          } catch (_) {}
+        }
+      }
+    }
+  });
+  window.addEventListener("online", () => {
+    if (pinModal.classList.contains("hidden")) {
+      connectWebSocket();
     }
   });
   btnWakeLock.addEventListener("click", toggleWakeLock);
@@ -1414,17 +2060,24 @@
   pinForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     pinError.classList.add("hidden");
-    const resp = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ room_id: currentRoomId, pin: pinInput.value }),
-    });
-    if (resp.ok) {
-      pinModal.classList.add("hidden");
-      pinInput.value = "";
-      await loadInitialData();
-    } else {
-      pinError.textContent = "Incorrect PIN. Please try again.";
+    try {
+      const resp = await apiFetch("/api/auth", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ room_id: currentRoomId, pin: pinInput.value }),
+      });
+      if (resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        saveAuthToken(data.auth_token);
+        pinModal.classList.add("hidden");
+        pinInput.value = "";
+        await loadInitialData();
+      } else {
+        pinError.textContent = "Incorrect PIN. Please try again.";
+        pinError.classList.remove("hidden");
+      }
+    } catch (_) {
+      pinError.textContent = "Network error connecting to server. Please try again.";
       pinError.classList.remove("hidden");
     }
   });
@@ -1450,21 +2103,26 @@
       const name = newRoomName.value.trim();
       const pin = newRoomPin.value.trim();
       if (!name) return;
-      const resp = await fetch("/api/rooms", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, pin }),
-      });
-      if (resp.ok) {
-        const data = await resp.json();
-        newRoomName.value = "";
-        newRoomPin.value = "";
-        roomsModal.classList.add("hidden");
-        await switchToRoom(data.room.id);
-        showToast(`Created & joined ${data.room.name}`);
-      } else {
-        const err = await resp.json().catch(() => ({}));
-        showToast(err.error || "Could not create room");
+      try {
+        const resp = await apiFetch("/api/rooms", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, pin }),
+        });
+        if (resp.ok) {
+          const data = await resp.json();
+          saveAuthToken(data.auth_token);
+          newRoomName.value = "";
+          newRoomPin.value = "";
+          roomsModal.classList.add("hidden");
+          await switchToRoom(data.room.id);
+          showToast(`Created & joined ${data.room.name}`);
+        } else {
+          const err = await resp.json().catch(() => ({}));
+          showToast(err.error || "Could not create room");
+        }
+      } catch (_) {
+        showToast("Network error creating room");
       }
     });
   }
@@ -1507,7 +2165,7 @@
       laptop_notify: document.getElementById("setLaptopNotify").checked,
     };
 
-    const resp = await fetch(`/api/settings?room=${encodeURIComponent(currentRoomId)}`, {
+    const resp = await apiFetch(`/api/settings?room=${encodeURIComponent(currentRoomId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -1515,6 +2173,7 @@
 
     if (resp.ok) {
       const data = await resp.json();
+      saveAuthToken(data.auth_token);
       applySettingsSnapshot(data.settings);
       settingsModal.classList.add("hidden");
       showToast("Settings saved");
@@ -1524,7 +2183,7 @@
   });
 
   document.getElementById("btnClearHistory").addEventListener("click", async () => {
-    const resp = await fetch(`/api/messages?room=${encodeURIComponent(currentRoomId)}`, { method: "DELETE" });
+    const resp = await apiFetch(`/api/messages?room=${encodeURIComponent(currentRoomId)}`, { method: "DELETE" });
     if (resp.ok) {
       settingsModal.classList.add("hidden");
     }

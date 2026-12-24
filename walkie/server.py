@@ -41,7 +41,7 @@ from .storage import (
 )
 
 
-MAX_LIVE_PCM_BYTES = 16000 * 2 * 90  # 90 seconds at 16 kHz mono 16-bit
+MAX_LIVE_PCM_BYTES = 48000 * 2 * 90  # Up to 90s at up to 48 kHz mono 16-bit
 LIVE_IDLE_TIMEOUT_SEC = 4.0
 LIVE_MAX_DURATION_SEC = 90.0
 AUTH_COOKIE_NAME = "walkie_rooms_auth"

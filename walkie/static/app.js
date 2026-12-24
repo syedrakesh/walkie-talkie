@@ -1,7 +1,9 @@
 (() => {
   "use strict";
 
-  const TARGET_RATE = 16000;
+  const TARGET_RATE = 24000;
+  const LIVE_BATCH_SAMPLES = 1536; // ~64ms at 24 kHz
+  const LIVE_JITTER_SEC = 0.14;    // 140ms jitter cushion for Tailscale Funnel / cellular
 
   // Persistent client identity
   let clientId = localStorage.getItem("walkie_client_id");
@@ -56,6 +58,8 @@
   let micSource = null;
   let workletNode = null;
   let scriptNode = null;
+  let resampleBuf = new Float32Array(0);
+  let resamplePhase = 0;
   let capturedClipChunks = [];
   let liveOutBuffer = [];
   let liveOutSamples = 0;
@@ -276,28 +280,57 @@
     playTone([660, 880], 0.07, 0.06);
   }
 
-  // Linear resampler from hardware sample rate to 16 kHz Int16 PCM
-  function downsampleToInt16(floatSamples, inputRate, targetRate = TARGET_RATE) {
+  // Continuous phase-accurate anti-aliased downsampler (no dropped samples between blocks)
+  function resetResampler() {
+    resampleBuf = new Float32Array(0);
+    resamplePhase = 0;
+  }
+
+  function downsampleToInt16(newSamples, inputRate, targetRate = TARGET_RATE) {
     if (inputRate === targetRate) {
-      const out = new Int16Array(floatSamples.length);
-      for (let i = 0; i < floatSamples.length; i++) {
-        const s = Math.max(-1, Math.min(1, floatSamples[i]));
+      const out = new Int16Array(newSamples.length);
+      for (let i = 0; i < newSamples.length; i++) {
+        const s = Math.max(-1, Math.min(1, newSamples[i]));
         out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
       }
       return out;
     }
+
+    const combined = new Float32Array(resampleBuf.length + newSamples.length);
+    combined.set(resampleBuf, 0);
+    combined.set(newSamples, resampleBuf.length);
+
     const ratio = inputRate / targetRate;
-    const outLen = Math.max(1, Math.floor(floatSamples.length / ratio));
-    const out = new Int16Array(outLen);
-    for (let i = 0; i < outLen; i++) {
-      const pos = i * ratio;
-      const idx = Math.floor(pos);
-      const frac = pos - idx;
-      const s0 = floatSamples[idx] || 0;
-      const s1 = floatSamples[Math.min(idx + 1, floatSamples.length - 1)] || s0;
-      const sample = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
-      out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+    let pos = resamplePhase;
+    const maxOut = Math.floor((combined.length - pos) / ratio);
+    if (maxOut <= 0) {
+      resampleBuf = combined;
+      return new Int16Array(0);
     }
+
+    const out = new Int16Array(maxOut);
+    for (let i = 0; i < maxOut; i++) {
+      const start = pos;
+      const end = pos + ratio;
+      const idxStart = Math.floor(start);
+      const idxEnd = Math.min(combined.length - 1, Math.floor(end));
+      let sum = 0;
+      let weight = 0;
+      for (let j = idxStart; j <= idxEnd; j++) {
+        const w = Math.min(j + 1, end) - Math.max(j, start);
+        if (w > 0) {
+          sum += combined[j] * w;
+          weight += w;
+        }
+      }
+      const sample = Math.max(-1, Math.min(1, weight > 0 ? sum / weight : combined[idxStart]));
+      out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+      pos = end;
+    }
+
+    const consumed = Math.floor(pos);
+    resamplePhase = pos - consumed;
+    resampleBuf = new Float32Array(combined.subarray(consumed));
     return out;
   }
 
@@ -360,7 +393,7 @@
       markAudioLocked(`📡 Live voice from ${speakerLabel} — Tap here to hear in real time!`);
       return;
     }
-    const int16 = new Int16Array(arrayBuffer);
+    const int16 = new Int16Array(arrayBuffer, 0, Math.floor(arrayBuffer.byteLength / 2));
     if (int16.length === 0) return;
 
     const audioBuf = ctx.createBuffer(1, int16.length, sampleRate);
@@ -369,14 +402,20 @@
       channel[i] = int16[i] / 32768;
     }
 
+    const now = ctx.currentTime;
+    const underrunOrStart = liveNextPlayTime < now || liveNextPlayTime > now + 0.75;
+    if (underrunOrStart) {
+      liveNextPlayTime = now + LIVE_JITTER_SEC;
+      // Gentle 2ms fade-in on stream start or underrun recovery to prevent clicks
+      const fadeSamples = Math.min(int16.length, Math.floor(sampleRate * 0.002));
+      for (let i = 0; i < fadeSamples; i++) {
+        channel[i] *= i / Math.max(1, fadeSamples);
+      }
+    }
+
     const src = ctx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(ctx.destination);
-
-    const now = ctx.currentTime;
-    if (liveNextPlayTime < now || liveNextPlayTime > now + 0.45) {
-      liveNextPlayTime = now + 0.045;
-    }
     src.start(liveNextPlayTime);
     liveNextPlayTime += audioBuf.duration;
   }
@@ -596,17 +635,18 @@
     capturedClipChunks = [];
     liveOutBuffer = [];
     liveOutSamples = 0;
+    resetResampler();
 
     try {
       await startMicCapture((int16Frame) => {
-        if (!isRecording) return;
+        if (!isRecording || int16Frame.length === 0) return;
         if (pttMode === "clip") {
           capturedClipChunks.push(int16Frame);
         } else if (ws && ws.readyState === WebSocket.OPEN) {
           liveOutBuffer.push(int16Frame);
           liveOutSamples += int16Frame.length;
-          // Batch ~512 samples (~32ms at 16 kHz) per WebSocket binary frame
-          if (liveOutSamples >= 512) {
+          // Batch ~1536 samples (~64ms at 24 kHz) per WebSocket binary frame
+          if (liveOutSamples >= LIVE_BATCH_SAMPLES) {
             flushLiveOutBuffer();
           }
         }
@@ -618,6 +658,7 @@
         return;
       }
 
+      resetResampler();
       isRecording = true;
       if (pttMode === "live" && ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "live_start", sample_rate: TARGET_RATE }));
@@ -798,7 +839,7 @@
       roomLockBadge.classList.toggle("hidden", !currentRoomPinRequired);
     }
     if (oledRoomTag) {
-      oledRoomTag.textContent = `ROOM: ${currentRoomId.toUpperCase()} • 16kHz`;
+      oledRoomTag.textContent = `ROOM: ${currentRoomId.toUpperCase()} • 24kHz`;
     }
   }
 

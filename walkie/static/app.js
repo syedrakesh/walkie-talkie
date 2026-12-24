@@ -30,6 +30,11 @@
   const deviceType = detectDeviceType();
 
   // State
+  const urlRoom = new URLSearchParams(location.search).get("room");
+  let currentRoomId = (urlRoom || localStorage.getItem("walkie_room_id") || "home").trim() || "home";
+  let currentRoomName = "Home Walkie-Talkie";
+  let currentRoomPinRequired = false;
+  let roomsCache = [];
   let ws = null;
   let reconnectTimer = null;
   let pttMode = localStorage.getItem("walkie_ptt_mode_v2") || "live"; // "live" | "clip"
@@ -61,7 +66,10 @@
   // DOM Elements
   const connLed = document.getElementById("connLed");
   const connStatus = document.getElementById("connStatus");
+  const btnRooms = document.getElementById("btnRooms");
   const roomTitle = document.getElementById("roomTitle");
+  const roomLockBadge = document.getElementById("roomLockBadge");
+  const oledRoomTag = document.getElementById("oledRoomTag");
   const deviceLabel = document.getElementById("deviceLabel");
   const onlineList = document.getElementById("onlineList");
   const btnAudioEnable = document.getElementById("btnAudioEnable");
@@ -99,9 +107,17 @@
   const btnGateDismiss = document.getElementById("btnGateDismiss");
 
   const pinModal = document.getElementById("pinModal");
+  const pinTitle = document.getElementById("pinTitle");
   const pinForm = document.getElementById("pinForm");
   const pinInput = document.getElementById("pinInput");
   const pinError = document.getElementById("pinError");
+  const btnPinSwitchRoom = document.getElementById("btnPinSwitchRoom");
+
+  const roomsModal = document.getElementById("roomsModal");
+  const roomsList = document.getElementById("roomsList");
+  const createRoomForm = document.getElementById("createRoomForm");
+  const newRoomName = document.getElementById("newRoomName");
+  const newRoomPin = document.getElementById("newRoomPin");
 
   const lanModal = document.getElementById("lanModal");
   const tailscaleSection = document.getElementById("tailscaleSection");
@@ -669,6 +685,7 @@
     const wavBlob = encodeWavFromInt16Chunks(capturedClipChunks, TARGET_RATE);
     const form = new FormData();
     form.append("audio", wavBlob, "clip.wav");
+    form.append("room_id", currentRoomId);
     form.append("sender_id", clientId);
     form.append("sender_name", deviceName);
 
@@ -774,6 +791,184 @@
   }
 
   // API calls
+  function updateRoomHeaderUi() {
+    roomTitle.textContent = currentRoomName || "Home Walkie-Talkie";
+    document.title = currentRoomName || "Home Walkie-Talkie";
+    if (roomLockBadge) {
+      roomLockBadge.classList.toggle("hidden", !currentRoomPinRequired);
+    }
+    if (oledRoomTag) {
+      oledRoomTag.textContent = `ROOM: ${currentRoomId.toUpperCase()} • 16kHz`;
+    }
+  }
+
+  function updateBrowserUrlForRoom(roomId) {
+    try {
+      const nextUrl = new URL(location.href);
+      if (roomId && roomId !== "home") {
+        nextUrl.searchParams.set("room", roomId);
+      } else {
+        nextUrl.searchParams.delete("room");
+      }
+      history.replaceState(null, "", nextUrl.toString());
+    } catch (_) {}
+  }
+
+  function showPinPrompt(roomName) {
+    if (audioGateModal) audioGateModal.classList.add("hidden");
+    if (pinTitle) {
+      pinTitle.textContent = `Unlock ${roomName || "Room"}`;
+    }
+    pinError.classList.add("hidden");
+    pinInput.value = "";
+    pinModal.classList.remove("hidden");
+    setTimeout(() => pinInput.focus(), 50);
+  }
+
+  async function refreshRoomsList() {
+    try {
+      const resp = await fetch("/api/rooms");
+      if (resp.ok) {
+        const data = await resp.json();
+        roomsCache = data.rooms || [];
+        renderRoomsList();
+      }
+    } catch (_) {}
+  }
+
+  function renderRoomsList() {
+    if (!roomsList) return;
+    roomsList.innerHTML = "";
+    roomsCache.forEach((room) => {
+      const row = document.createElement("div");
+      row.className = "room-item" + (room.id === currentRoomId ? " active" : "");
+
+      const info = document.createElement("div");
+      info.className = "room-item-info";
+
+      const title = document.createElement("div");
+      title.className = "room-item-name";
+      title.textContent = room.name + (room.pin_required ? " 🔒" : "");
+      info.appendChild(title);
+
+      const meta = document.createElement("div");
+      meta.className = "room-item-meta";
+      meta.textContent = `/${room.id} • ${room.online_count || 0} online`;
+      info.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "room-item-actions";
+
+      const joinBtn = document.createElement("button");
+      joinBtn.type = "button";
+      joinBtn.className = room.id === currentRoomId ? "btn btn-outline btn-xs" : "btn btn-primary btn-xs";
+      joinBtn.textContent = room.id === currentRoomId ? "Active" : "Join";
+      joinBtn.disabled = room.id === currentRoomId;
+      joinBtn.addEventListener("click", () => {
+        roomsModal.classList.add("hidden");
+        switchToRoom(room.id);
+      });
+      actions.appendChild(joinBtn);
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn btn-outline btn-xs";
+      copyBtn.textContent = "Copy Link";
+      copyBtn.addEventListener("click", async () => {
+        const shareUrl = new URL(location.origin + "/");
+        if (room.id !== "home") shareUrl.searchParams.set("room", room.id);
+        try {
+          await navigator.clipboard.writeText(shareUrl.toString());
+          showToast(`Copied link for ${room.name}`);
+        } catch (_) {
+          showToast(shareUrl.toString());
+        }
+      });
+      actions.appendChild(copyBtn);
+
+      if (room.id !== "home") {
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "btn btn-danger btn-xs";
+        delBtn.textContent = "✕";
+        delBtn.title = `Delete ${room.name}`;
+        delBtn.addEventListener("click", async () => {
+          const resp = await fetch(`/api/rooms/${encodeURIComponent(room.id)}`, {
+            method: "DELETE",
+          });
+          if (resp.status === 401) {
+            roomsModal.classList.add("hidden");
+            await switchToRoom(room.id);
+            showToast("Enter the room PIN first before deleting it");
+            return;
+          }
+          if (resp.ok) {
+            showToast(`Deleted ${room.name}`);
+            if (room.id === currentRoomId) {
+              await switchToRoom("home");
+            }
+            await refreshRoomsList();
+          } else {
+            const err = await resp.json().catch(() => ({}));
+            showToast(err.error || "Failed to delete room");
+          }
+        });
+        actions.appendChild(delBtn);
+      }
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      roomsList.appendChild(row);
+    });
+  }
+
+  async function switchToRoom(roomId) {
+    if (isRecording) {
+      await endPtt();
+    }
+    currentRoomId = roomId || "home";
+    localStorage.setItem("walkie_room_id", currentRoomId);
+    updateBrowserUrlForRoom(currentRoomId);
+    clearTimeout(reconnectTimer);
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      ws = null;
+    }
+    activeSpeaker = null;
+    unreadCount = 0;
+    if (unreadBadge) {
+      unreadBadge.textContent = "0";
+      unreadBadge.classList.add("hidden");
+    }
+    clearTimelineUi();
+    updatePttUi();
+    updateChannelBanner();
+
+    try {
+      const statusResp = await fetch(`/api/status?room=${encodeURIComponent(currentRoomId)}`);
+      if (statusResp.ok) {
+        statusInfo = await statusResp.json();
+        currentRoomId = statusInfo.room_id || "home";
+        currentRoomName = statusInfo.room_name || "Home Walkie-Talkie";
+        currentRoomPinRequired = !!statusInfo.pin_required;
+        roomsCache = statusInfo.rooms || roomsCache;
+        localStorage.setItem("walkie_room_id", currentRoomId);
+        updateBrowserUrlForRoom(currentRoomId);
+        updateRoomHeaderUi();
+        if (statusInfo.room_not_found) {
+          showToast("Room not found — switched to Home");
+        }
+        if (statusInfo.pin_required && !statusInfo.authenticated) {
+          showPinPrompt(currentRoomName);
+          return;
+        }
+      }
+    } catch (_) {}
+
+    await loadInitialData();
+  }
+
   async function sendTextMessage(text) {
     const clean = text.trim();
     if (!clean) return;
@@ -783,6 +978,7 @@
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          room_id: currentRoomId,
           sender_id: clientId,
           sender_name: deviceName,
           text: clean,
@@ -799,18 +995,20 @@
   }
 
   async function loadInitialData() {
+    const q = `room=${encodeURIComponent(currentRoomId)}`;
     const [msgResp, setResp] = await Promise.all([
-      fetch("/api/messages?limit=80"),
-      fetch("/api/settings"),
+      fetch(`/api/messages?${q}&limit=80`),
+      fetch(`/api/settings?${q}`),
     ]);
 
     if (msgResp.status === 401 || setResp.status === 401) {
-      pinModal.classList.remove("hidden");
+      showPinPrompt(currentRoomName);
       return;
     }
 
     if (msgResp.ok) {
       const data = await msgResp.json();
+      currentRoomName = data.room_name || currentRoomName;
       clearTimelineUi();
       (data.messages || []).forEach((m) => renderMessage(m, false));
       timeline.scrollTop = timeline.scrollHeight;
@@ -830,8 +1028,9 @@
 
   function applySettingsSnapshot(s) {
     currentSettings = s;
-    roomTitle.textContent = s.room_name || "Home Walkie-Talkie";
-    document.title = s.room_name || "Home Walkie-Talkie";
+    currentRoomName = s.room_name || "Home Walkie-Talkie";
+    currentRoomPinRequired = !!s.pin_enabled;
+    updateRoomHeaderUi();
     renderQuickPhrases(s.quick_phrases);
   }
 
@@ -843,7 +1042,8 @@
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const url =
       `${proto}//${location.host}/ws?client_id=${encodeURIComponent(clientId)}` +
-      `&name=${encodeURIComponent(deviceName)}&device=${encodeURIComponent(deviceType)}`;
+      `&name=${encodeURIComponent(deviceName)}&device=${encodeURIComponent(deviceType)}` +
+      `&room=${encodeURIComponent(currentRoomId)}`;
 
     connLed.className = "led";
     connStatus.textContent = "Connecting…";
@@ -945,6 +1145,19 @@
           if (msg.settings) applySettingsSnapshot(msg.settings);
           break;
 
+        case "rooms_updated":
+          if (!roomsModal.classList.contains("hidden")) {
+            refreshRoomsList();
+          }
+          break;
+
+        case "room_deleted":
+          if (msg.room_id === currentRoomId) {
+            showToast("Room was deleted — returning to Home");
+            switchToRoom("home");
+          }
+          break;
+
         case "history_cleared":
           clearTimelineUi();
           showToast("History cleared");
@@ -998,6 +1211,10 @@
   // Settings Modal logic
   function populateSettingsModal() {
     const s = currentSettings || {};
+    const titleEl = document.getElementById("settingsTitle");
+    if (titleEl) {
+      titleEl.textContent = `Settings — ${currentRoomName}`;
+    }
     document.getElementById("setDeviceName").value = deviceName;
     document.getElementById("setRoomName").value = s.room_name || "Home Walkie-Talkie";
     document.getElementById("setPinCode").value = "";
@@ -1126,7 +1343,13 @@
     if (ev.code !== "Space" || ev.repeat) return;
     const tag = (document.activeElement && document.activeElement.tagName) || "";
     if (["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(tag)) return;
-    if (!pinModal.classList.contains("hidden") || !settingsModal.classList.contains("hidden")) return;
+    if (
+      !pinModal.classList.contains("hidden") ||
+      !settingsModal.classList.contains("hidden") ||
+      !roomsModal.classList.contains("hidden")
+    ) {
+      return;
+    }
     ev.preventDefault();
     beginPtt();
   });
@@ -1153,7 +1376,7 @@
     const resp = await fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pin: pinInput.value }),
+      body: JSON.stringify({ room_id: currentRoomId, pin: pinInput.value }),
     });
     if (resp.ok) {
       pinModal.classList.add("hidden");
@@ -1164,6 +1387,46 @@
       pinError.classList.remove("hidden");
     }
   });
+
+  if (btnPinSwitchRoom) {
+    btnPinSwitchRoom.addEventListener("click", async () => {
+      pinModal.classList.add("hidden");
+      await refreshRoomsList();
+      roomsModal.classList.remove("hidden");
+    });
+  }
+
+  if (btnRooms) {
+    btnRooms.addEventListener("click", async () => {
+      await refreshRoomsList();
+      roomsModal.classList.remove("hidden");
+    });
+  }
+
+  if (createRoomForm) {
+    createRoomForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const name = newRoomName.value.trim();
+      const pin = newRoomPin.value.trim();
+      if (!name) return;
+      const resp = await fetch("/api/rooms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, pin }),
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        newRoomName.value = "";
+        newRoomPin.value = "";
+        roomsModal.classList.add("hidden");
+        await switchToRoom(data.room.id);
+        showToast(`Created & joined ${data.room.name}`);
+      } else {
+        const err = await resp.json().catch(() => ({}));
+        showToast(err.error || "Could not create room");
+      }
+    });
+  }
 
   btnLanInfo.addEventListener("click", () => {
     populateLanModal();
@@ -1194,7 +1457,8 @@
     }
 
     const payload = {
-      room_name: document.getElementById("setRoomName").value.trim() || "Home Walkie-Talkie",
+      room_id: currentRoomId,
+      room_name: document.getElementById("setRoomName").value.trim() || currentRoomName,
       pin_code: document.getElementById("setPinCode").value,
       clear_pin: document.getElementById("setClearPin").checked,
       save_live_clips: document.getElementById("setSaveLive").checked,
@@ -1202,7 +1466,7 @@
       laptop_notify: document.getElementById("setLaptopNotify").checked,
     };
 
-    const resp = await fetch("/api/settings", {
+    const resp = await fetch(`/api/settings?room=${encodeURIComponent(currentRoomId)}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -1219,7 +1483,7 @@
   });
 
   document.getElementById("btnClearHistory").addEventListener("click", async () => {
-    const resp = await fetch("/api/messages", { method: "DELETE" });
+    const resp = await fetch(`/api/messages?room=${encodeURIComponent(currentRoomId)}`, { method: "DELETE" });
     if (resp.ok) {
       settingsModal.classList.add("hidden");
     }
@@ -1233,20 +1497,7 @@
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     }
 
-    try {
-      const statusResp = await fetch("/api/status");
-      if (statusResp.ok) {
-        statusInfo = await statusResp.json();
-        roomTitle.textContent = statusInfo.room_name || "Home Walkie-Talkie";
-        if (statusInfo.pin_required && !statusInfo.authenticated) {
-          if (audioGateModal) audioGateModal.classList.add("hidden");
-          pinModal.classList.remove("hidden");
-          return;
-        }
-      }
-    } catch (_) {}
-
-    await loadInitialData();
+    await switchToRoom(currentRoomId);
   }
 
   init();

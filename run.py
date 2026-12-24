@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 from pathlib import Path
 
@@ -98,6 +99,7 @@ def main() -> None:
         audio_dir=config.audio_path,
         max_clips=config.max_saved_clips,
     )
+    force_default_pin = bool(args.pin is not None or os.environ.get("WALKIE_PIN"))
     hub = WalkieHub(
         config=config,
         store=store,
@@ -106,6 +108,7 @@ def main() -> None:
         ca_cert_path=ca_crt,
         static_dir=static_dir,
         icons_dir=icons_dir,
+        force_default_pin=force_default_pin,
     )
 
     http_app, https_app = create_applications(hub)

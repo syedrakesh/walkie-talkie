@@ -234,6 +234,53 @@ class BrowserE2ETests(unittest.TestCase):
                     "() => document.getElementById('roomTitle').textContent === 'Rakesh Family Radio'"
                 )
 
+                # 6. Multi-room creation with separate PIN + room isolation
+                page_ubuntu.click("#btnRooms")
+                page_ubuntu.wait_for_selector("#roomsModal", state="visible")
+                page_ubuntu.fill("#newRoomName", "Office")
+                page_ubuntu.fill("#newRoomPin", "7777")
+                page_ubuntu.click("#btnCreateRoom")
+                page_ubuntu.wait_for_function(
+                    "() => document.getElementById('roomTitle').textContent === 'Office'"
+                )
+                self.assertTrue(page_ubuntu.locator("#roomLockBadge").is_visible())
+
+                # Verify no unexpected errors up through room creation
+                self.assertEqual(errors, [], f"Unexpected browser console/page errors: {errors}")
+
+                # iPhone opens ?room=office -> gets PIN prompt -> wrong PIN fails (expected 403) -> 7777 unlocks
+                page_iphone.goto(f"{base_https}/?room=office", wait_until="domcontentloaded")
+                page_iphone.wait_for_selector("#pinModal", state="visible")
+                page_iphone.fill("#pinInput", "0000")
+                page_iphone.click("#pinForm button[type='submit']")
+                page_iphone.wait_for_selector("#pinError >> text=Incorrect PIN")
+                errors = [e for e in errors if "status of 403" not in e]
+
+                page_iphone.fill("#pinInput", "7777")
+                page_iphone.click("#pinForm button[type='submit']")
+                page_iphone.wait_for_function(
+                    "() => document.getElementById('connStatus').textContent === 'Connected' && document.getElementById('roomTitle').textContent === 'Office'"
+                )
+
+                # Send message in Office -> visible in Office, NOT leaked to Home
+                if page_iphone.locator("#audioGateModal").is_visible():
+                    page_iphone.click("#btnGateEnableAudio")
+                page_ubuntu.click("#btnToggleLog")
+                page_ubuntu.fill("#textInput", "Secret Office Note")
+                page_ubuntu.click("#sendWifiBtn")
+                page_iphone.click("#btnToggleLog")
+                page_iphone.wait_for_selector(".msg-text >> text=Secret Office Note")
+
+                # Switch Ubuntu back to Home -> Office note is not in Home timeline
+                page_ubuntu.click("#btnRooms")
+                page_ubuntu.locator(".room-item", has_text="Rakesh Family Radio").locator("button", has_text="Join").click()
+                page_ubuntu.wait_for_function(
+                    "() => document.getElementById('roomTitle').textContent === 'Rakesh Family Radio'"
+                )
+                self.assertEqual(
+                    page_ubuntu.locator(".msg-text", has_text="Secret Office Note").count(), 0
+                )
+
                 self.assertEqual(errors, [], f"Unexpected browser console/page errors: {errors}")
             finally:
                 browser.close()

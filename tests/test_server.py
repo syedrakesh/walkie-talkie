@@ -295,6 +295,116 @@ class WalkieServerIntegrationTests(tornado.testing.AsyncTestCase):
         self.assertEqual(self.hub.clients["ts-iphone"].remote_ip, "100.64.0.9")
         ws_ts.close()
 
+    @tornado.testing.gen_test
+    async def test_multi_room_separate_pins_and_channel_isolation(self) -> None:
+        async with httpx.AsyncClient(verify=self.client_ssl) as client:
+            # Unlock default 'home' room (PIN 2468)
+            r_home_ok = await client.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "home", "pin": "2468"},
+            )
+            self.assertEqual(r_home_ok.status_code, 200)
+
+            # Create 'office' with separate PIN '9999' and 'kitchen' with no PIN
+            r_off = await client.post(
+                f"https://localhost:{self.https_port}/api/rooms",
+                json={"name": "Office", "pin": "9999"},
+            )
+            self.assertEqual(r_off.status_code, 200)
+            self.assertEqual(r_off.json()["room"]["id"], "office")
+
+            r_kit = await client.post(
+                f"https://localhost:{self.https_port}/api/rooms",
+                json={"name": "Kitchen", "pin": ""},
+            )
+            self.assertEqual(r_kit.status_code, 200)
+
+            # Upload a private clip inside 'office' as creator
+            wav_bytes = pcm16_to_wav_bytes(b"\x02\x00" * 4000, sample_rate=16000)
+            r_clip = await client.post(
+                f"https://localhost:{self.https_port}/api/send-clip",
+                files={"audio": ("clip.wav", wav_bytes, "audio/wav")},
+                data={"room_id": "office", "sender_id": "u1", "sender_name": "Ubuntu"},
+            )
+            self.assertEqual(r_clip.status_code, 200)
+            office_audio_url = r_clip.json()["message"]["audio_url"]
+
+        # Second client: authorized ONLY for 'home' (2468), NOT 'office' (9999)
+        async with httpx.AsyncClient(verify=self.client_ssl) as peer:
+            await peer.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "home", "pin": "2468"},
+            )
+            # Home works, Kitchen (open) works, Office is blocked (401)!
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}/api/messages?room=home")).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}/api/messages?room=kitchen")).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}/api/messages?room=office")).status_code,
+                401,
+            )
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}{office_audio_url}")).status_code,
+                401,
+            )
+
+            # Wrong PIN on office fails, right PIN unlocks office while keeping home unlocked
+            r_bad_off = await peer.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "office", "pin": "2468"},
+            )
+            self.assertEqual(r_bad_off.status_code, 403)
+            r_ok_off = await peer.post(
+                f"https://localhost:{self.https_port}/api/auth",
+                json={"room_id": "office", "pin": "9999"},
+            )
+            self.assertEqual(r_ok_off.status_code, 200)
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}{office_audio_url}")).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await peer.get(f"https://localhost:{self.https_port}/api/messages?room=home")).status_code,
+                200,
+            )
+
+        # Verify independent live PTT rooms (speaking in 'office' does not block 'kitchen')
+        req_off = tornado.httpclient.HTTPRequest(
+            f"wss://localhost:{self.https_port}/ws?client_id=off-1&name=U1&room=office&pin=9999",
+            ssl_options=self.client_ssl,
+        )
+        req_kit = tornado.httpclient.HTTPRequest(
+            f"wss://localhost:{self.https_port}/ws?client_id=kit-1&name=U2&room=kitchen",
+            ssl_options=self.client_ssl,
+        )
+        ws_off = await tornado.websocket.websocket_connect(req_off)
+        ws_kit = await tornado.websocket.websocket_connect(req_kit)
+        await ws_off.read_message()  # welcome
+        await ws_kit.read_message()  # welcome
+
+        await ws_off.write_message(json.dumps({"type": "live_start", "sample_rate": 16000}))
+        await ws_kit.write_message(json.dumps({"type": "live_start", "sample_rate": 16000}))
+
+        # Drain potential rooms_updated before live_start
+        for _ in range(4):
+            msg = json.loads(await ws_off.read_message())
+            if msg["type"] == "live_start":
+                self.assertEqual(msg["speaker"]["room_id"], "office")
+                break
+        for _ in range(4):
+            msg = json.loads(await ws_kit.read_message())
+            if msg["type"] == "live_start":
+                self.assertEqual(msg["speaker"]["room_id"], "kitchen")
+                break
+
+        ws_off.close()
+        ws_kit.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,6 +102,138 @@ html, body {
   gap: 8px;
 }
 
+.room-title-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  padding: 2px 6px 2px 2px;
+  margin: -2px 0 -2px -2px;
+  color: inherit;
+  cursor: pointer;
+  min-width: 0;
+  max-width: 100%;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.room-title-btn:hover {
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--border);
+}
+
+.lock-tag {
+  font-size: 0.78rem;
+  line-height: 1;
+}
+
+.caret {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.rooms-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.rooms-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.room-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+}
+
+.room-item.active {
+  background: rgba(56, 189, 248, 0.11);
+  border-color: rgba(56, 189, 248, 0.48);
+}
+
+.room-item-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.room-item-name {
+  font-weight: 700;
+  font-size: 0.94rem;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.room-item-meta {
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-family: var(--mono);
+}
+
+.room-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.btn-xs {
+  padding: 6px 10px;
+  font-size: 0.76rem;
+  border-radius: 8px;
+}
+
+.create-room-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border-radius: 14px;
+  background: rgba(5, 8, 17, 0.55);
+  border: 1px solid var(--border);
+}
+
+.create-room-form h3 {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--accent);
+}
+
+.create-room-form label span {
+  display: block;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 5px;
+}
+
+.create-room-form input {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(5, 8, 17, 0.85);
+  color: var(--text);
+  font-size: 0.9rem;
+  outline: none;
+}
+
+.create-room-form input:focus {
+  border-color: var(--accent);
+}
+
 .brand h1 {
   margin: 0;
   font-size: 1.02rem;

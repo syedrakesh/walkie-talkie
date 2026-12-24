@@ -1,8 +1,9 @@
-"""Tornado HTTP onboarding + HTTPS Walkie-Talkie & WebSocket server."""
+"""Tornado HTTP onboarding + HTTPS Multi-Room Walkie-Talkie & WebSocket server."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import html
@@ -31,12 +32,19 @@ from .certs import (
 from .config import AppConfig
 from .desktop import LaptopAudioBridge, send_desktop_notification
 from .sms import SmsGateway
-from .storage import MessageStore, SAFE_FILENAME_RE, pcm16_to_wav_bytes
+from .storage import (
+    DEFAULT_ROOM_ID,
+    MessageStore,
+    RoomRecord,
+    SAFE_FILENAME_RE,
+    pcm16_to_wav_bytes,
+)
 
 
 MAX_LIVE_PCM_BYTES = 16000 * 2 * 90  # 90 seconds at 16 kHz mono 16-bit
 LIVE_IDLE_TIMEOUT_SEC = 4.0
 LIVE_MAX_DURATION_SEC = 90.0
+AUTH_COOKIE_NAME = "walkie_rooms_auth"
 
 
 @dataclass
@@ -47,6 +55,7 @@ class ClientSession:
     name: str
     device: str
     handler: tornado.websocket.WebSocketHandler
+    room_id: str = DEFAULT_ROOM_ID
     remote_ip: str = ""
     is_local: bool = False
     audio_unlocked: bool = False
@@ -57,6 +66,7 @@ class ClientSession:
             "client_id": self.client_id,
             "name": self.name,
             "device": self.device,
+            "room_id": self.room_id,
             "audio_unlocked": self.audio_unlocked,
             "connected_at": self.connected_at,
         }
@@ -64,8 +74,9 @@ class ClientSession:
 
 @dataclass
 class ActiveSpeaker:
-    """Tracks the current half-duplex Live PTT speaker."""
+    """Tracks the current half-duplex Live PTT speaker in a room."""
 
+    room_id: str
     client_id: str
     sender_name: str
     sample_rate: int = 16000
@@ -76,6 +87,7 @@ class ActiveSpeaker:
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
+            "room_id": self.room_id,
             "client_id": self.client_id,
             "sender_name": self.sender_name,
             "sample_rate": self.sample_rate,
@@ -84,7 +96,7 @@ class ActiveSpeaker:
 
 
 class WalkieHub:
-    """Shared state across HTTP onboarding and HTTPS WebSocket/API handlers."""
+    """Shared multi-room state across HTTP onboarding and HTTPS WebSocket/API handlers."""
 
     def __init__(
         self,
@@ -96,6 +108,7 @@ class WalkieHub:
         ca_cert_path: Path,
         static_dir: Path,
         icons_dir: Path,
+        force_default_pin: bool = False,
     ) -> None:
         self.config = config
         self.store = store
@@ -106,30 +119,93 @@ class WalkieHub:
         self.icons_dir = icons_dir
         self.session_secret = os.urandom(32)
         self.clients: dict[str, ClientSession] = {}
-        self.active_speaker: ActiveSpeaker | None = None
+        self.active_speakers: dict[str, ActiveSpeaker] = {}
+        self._laptop_stream_room_id: str | None = None
 
-    def make_auth_cookie(self, pin_code: str) -> str:
-        return hmac.new(
-            self.session_secret, pin_code.encode("utf-8"), hashlib.sha256
-        ).hexdigest()
+        self.store.ensure_default_room(
+            name=config.room_name or "Home Walkie-Talkie",
+            default_pin=config.pin_code,
+            force_pin=force_default_pin,
+        )
 
-    def verify_pin_value(self, candidate: str) -> bool:
-        if not self.config.pin_code:
-            return True
-        return hmac.compare_digest(candidate, self.config.pin_code)
+    # ------------------------------------------------------------------
+    # Signed per-room auth cookie helpers
+    # ------------------------------------------------------------------
 
-    def verify_request_auth(self, handler: tornado.web.RequestHandler) -> bool:
-        if not self.config.pin_code:
+    def encode_auth_cookie(self, unlocked_map: dict[str, str]) -> str:
+        raw = json.dumps(unlocked_map, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        b64 = base64.urlsafe_b64encode(raw).decode("ascii")
+        sig = hmac.new(self.session_secret, b64.encode("ascii"), hashlib.sha256).hexdigest()
+        return f"{b64}.{sig}"
+
+    def decode_auth_cookie(self, cookie_val: str) -> dict[str, str]:
+        if not cookie_val or "." not in cookie_val:
+            return {}
+        try:
+            b64, sig = cookie_val.split(".", 1)
+            expected = hmac.new(
+                self.session_secret, b64.encode("ascii"), hashlib.sha256
+            ).hexdigest()
+            if not hmac.compare_digest(sig, expected):
+                return {}
+            data = json.loads(base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8"))
+            if isinstance(data, dict):
+                return {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            pass
+        return {}
+
+    def get_handler_auth_map(self, handler: tornado.web.RequestHandler) -> dict[str, str]:
+        return self.decode_auth_cookie(handler.get_cookie(AUTH_COOKIE_NAME, ""))
+
+    def is_room_authorized(
+        self,
+        room: RoomRecord,
+        *,
+        auth_map: dict[str, str],
+        header_pin: str = "",
+        query_pin: str = "",
+    ) -> bool:
+        if not room.pin_required:
             return True
-        header_pin = handler.request.headers.get("X-Walkie-Pin", "")
-        if header_pin and self.verify_pin_value(header_pin):
+        if header_pin and room.verify_pin(header_pin):
             return True
-        query_pin = handler.get_query_argument("pin", "")
-        if query_pin and self.verify_pin_value(query_pin):
+        if query_pin and room.verify_pin(query_pin):
             return True
-        cookie_val = handler.get_cookie("walkie_session", "")
-        expected_cookie = self.make_auth_cookie(self.config.pin_code)
-        return bool(cookie_val and hmac.compare_digest(cookie_val, expected_cookie))
+        return auth_map.get(room.id) == room.pin_tag
+
+    def verify_request_auth(
+        self, handler: tornado.web.RequestHandler, room: RoomRecord
+    ) -> bool:
+        return self.is_room_authorized(
+            room,
+            auth_map=self.get_handler_auth_map(handler),
+            header_pin=handler.request.headers.get("X-Walkie-Pin", ""),
+            query_pin=handler.get_query_argument("pin", ""),
+        )
+
+    def grant_room_cookie(
+        self, handler: tornado.web.RequestHandler, room: RoomRecord
+    ) -> None:
+        auth_map = self.get_handler_auth_map(handler)
+        if room.pin_required:
+            auth_map[room.id] = room.pin_tag
+        else:
+            auth_map.pop(room.id, None)
+        if auth_map:
+            handler.set_cookie(
+                AUTH_COOKIE_NAME,
+                self.encode_auth_cookie(auth_map),
+                httponly=True,
+                samesite="Lax",
+                secure=True,
+            )
+        else:
+            handler.clear_cookie(AUTH_COOKIE_NAME)
+
+    # ------------------------------------------------------------------
+    # URLs & room listing
+    # ------------------------------------------------------------------
 
     def get_lan_urls(self) -> dict[str, list[str]]:
         ips = [ip for ip in detect_local_ips() if ip != "127.0.0.1"]
@@ -144,16 +220,55 @@ class WalkieHub:
             "tailscale": [f"https://{ts_dns}"] if ts_dns else [],
         }
 
-    def list_online_clients(self) -> list[dict[str, Any]]:
-        return [c.to_public_dict() for c in self.clients.values()]
+    def room_online_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for c in self.clients.values():
+            counts[c.room_id] = counts.get(c.room_id, 0) + 1
+        return counts
 
-    def has_other_online_peers(self, sender_id: str) -> bool:
-        return any(cid != sender_id for cid in self.clients)
+    def list_public_rooms(self, auth_map: dict[str, str] | None = None) -> list[dict[str, Any]]:
+        counts = self.room_online_counts()
+        amap = auth_map or {}
+        result: list[dict[str, Any]] = []
+        for room in self.store.list_rooms():
+            unlocked = (not room.pin_required) or (amap.get(room.id) == room.pin_tag)
+            result.append(
+                room.to_public_dict(
+                    online_count=counts.get(room.id, 0),
+                    unlocked=unlocked,
+                )
+            )
+        return result
 
-    def broadcast_json(self, payload: dict[str, Any], exclude_id: str | None = None) -> None:
+    def list_online_clients(self, room_id: str = DEFAULT_ROOM_ID) -> list[dict[str, Any]]:
+        return [
+            c.to_public_dict()
+            for c in self.clients.values()
+            if c.room_id == room_id
+        ]
+
+    def has_other_online_peers(self, sender_id: str, room_id: str = DEFAULT_ROOM_ID) -> bool:
+        return any(
+            c.room_id == room_id and c.client_id != sender_id
+            for c in self.clients.values()
+        )
+
+    # ------------------------------------------------------------------
+    # WebSocket room broadcasts
+    # ------------------------------------------------------------------
+
+    def broadcast_json(
+        self,
+        payload: dict[str, Any],
+        *,
+        room_id: str | None = None,
+        exclude_id: str | None = None,
+    ) -> None:
         raw = json.dumps(payload)
         dead: list[str] = []
         for cid, session in list(self.clients.items()):
+            if room_id is not None and session.room_id != room_id:
+                continue
             if exclude_id and cid == exclude_id:
                 continue
             try:
@@ -163,9 +278,17 @@ class WalkieHub:
         for cid in dead:
             self.unregister_client(cid)
 
-    def broadcast_binary(self, data: bytes, exclude_id: str | None = None) -> None:
+    def broadcast_binary(
+        self,
+        data: bytes,
+        *,
+        room_id: str,
+        exclude_id: str | None = None,
+    ) -> None:
         dead: list[str] = []
         for cid, session in list(self.clients.items()):
+            if session.room_id != room_id:
+                continue
             if exclude_id and cid == exclude_id:
                 continue
             try:
@@ -175,93 +298,128 @@ class WalkieHub:
         for cid in dead:
             self.unregister_client(cid)
 
-    def register_client(self, session: ClientSession) -> None:
-        self.clients[session.client_id] = session
-        self.broadcast_json(
-            {"type": "presence", "online": self.list_online_clients()},
-            exclude_id=session.client_id,
-        )
+    def broadcast_rooms_updated(self) -> None:
+        counts = self.room_online_counts()
+        rooms_basic = [
+            {
+                "id": r.id,
+                "name": r.name,
+                "pin_required": r.pin_required,
+                "online_count": counts.get(r.id, 0),
+            }
+            for r in self.store.list_rooms()
+        ]
+        self.broadcast_json({"type": "rooms_updated", "rooms": rooms_basic})
 
     def unregister_client(self, client_id: str) -> None:
         removed = self.clients.pop(client_id, None)
-        if self.active_speaker and self.active_speaker.client_id == client_id:
-            self.finish_live_speaker(reason="disconnect")
-        if removed:
-            self.broadcast_json(
-                {"type": "presence", "online": self.list_online_clients()}
-            )
+        if not removed:
+            return
+        room_id = removed.room_id
+        speaker = self.active_speakers.get(room_id)
+        if speaker and speaker.client_id == client_id:
+            self.finish_live_speaker(room_id, reason="disconnect")
+        self.broadcast_json(
+            {"type": "presence", "online": self.list_online_clients(room_id)},
+            room_id=room_id,
+        )
 
-    def should_use_laptop_speaker(self, sender_id: str) -> bool:
-        """Play on Ubuntu OS speakers unless the sender is local or a local browser already plays live."""
+    # ------------------------------------------------------------------
+    # Live PTT per-room coordination
+    # ------------------------------------------------------------------
+
+    def should_use_laptop_speaker(self, sender_id: str, room_id: str = DEFAULT_ROOM_ID) -> bool:
+        """Play on Ubuntu OS speakers unless sender is local or a local browser in room plays live."""
         if not self.config.laptop_speaker or not self.audio_bridge.available:
             return False
         sender_session = self.clients.get(sender_id)
         if sender_session and sender_session.is_local:
             return False
         for cid, session in self.clients.items():
-            if cid != sender_id and session.is_local and session.audio_unlocked:
+            if (
+                session.room_id == room_id
+                and cid != sender_id
+                and session.is_local
+                and session.audio_unlocked
+            ):
                 return False
         return True
 
     def start_live_speaker(
-        self, client_id: str, sender_name: str, sample_rate: int = 16000
+        self,
+        client_id: str,
+        sender_name: str,
+        *,
+        room_id: str = DEFAULT_ROOM_ID,
+        sample_rate: int = 16000,
     ) -> tuple[bool, str]:
-        if self.active_speaker and self.active_speaker.client_id != client_id:
-            return False, f"Channel busy ({self.active_speaker.sender_name} is speaking)"
+        existing = self.active_speakers.get(room_id)
+        if existing and existing.client_id != client_id:
+            return False, f"Channel busy ({existing.sender_name} is speaking)"
 
-        if self.active_speaker and self.active_speaker.client_id == client_id:
+        if existing and existing.client_id == client_id:
             return True, ""
 
         rate = sample_rate if 8000 <= sample_rate <= 48000 else 16000
-        self.active_speaker = ActiveSpeaker(
+        speaker = ActiveSpeaker(
+            room_id=room_id,
             client_id=client_id,
             sender_name=sender_name,
             sample_rate=rate,
         )
+        self.active_speakers[room_id] = speaker
         self.broadcast_json(
-            {
-                "type": "live_start",
-                "speaker": self.active_speaker.to_public_dict(),
-            }
+            {"type": "live_start", "speaker": speaker.to_public_dict()},
+            room_id=room_id,
         )
-        if self.should_use_laptop_speaker(client_id):
+        if self._laptop_stream_room_id is None and self.should_use_laptop_speaker(
+            client_id, room_id
+        ):
+            self._laptop_stream_room_id = room_id
             self.audio_bridge.start_stream(sample_rate=rate)
         return True, ""
 
     def append_live_chunk(self, client_id: str, pcm_bytes: bytes) -> None:
-        speaker = self.active_speaker
-        if not speaker or speaker.client_id != client_id or not pcm_bytes:
+        session = self.clients.get(client_id)
+        if not session or not pcm_bytes:
+            return
+        room_id = session.room_id
+        speaker = self.active_speakers.get(room_id)
+        if not speaker or speaker.client_id != client_id:
             return
         speaker.last_chunk_at = time.time()
         if speaker.total_bytes + len(pcm_bytes) <= MAX_LIVE_PCM_BYTES:
             speaker.pcm_chunks.append(pcm_bytes)
             speaker.total_bytes += len(pcm_bytes)
-        self.broadcast_binary(pcm_bytes, exclude_id=client_id)
-        if self.should_use_laptop_speaker(client_id):
+        self.broadcast_binary(pcm_bytes, room_id=room_id, exclude_id=client_id)
+        if self._laptop_stream_room_id == room_id:
             self.audio_bridge.write_stream_pcm(pcm_bytes)
 
-    def finish_live_speaker(self, reason: str = "released") -> None:
-        speaker = self.active_speaker
+    def finish_live_speaker(self, room_id: str, reason: str = "released") -> None:
+        speaker = self.active_speakers.pop(room_id, None)
         if not speaker:
             return
-        self.active_speaker = None
-        self.audio_bridge.end_stream()
+        if self._laptop_stream_room_id == room_id:
+            self._laptop_stream_room_id = None
+            self.audio_bridge.end_stream()
         self.broadcast_json(
             {
                 "type": "live_end",
+                "room_id": room_id,
                 "client_id": speaker.client_id,
                 "sender_name": speaker.sender_name,
                 "reason": reason,
-            }
+            },
+            room_id=room_id,
         )
 
-        # Optionally persist live PTT transmission as a replayable clip in history
         if self.config.save_live_clips and speaker.total_bytes >= 3200:
             pcm_all = b"".join(speaker.pcm_chunks)
             wav_bytes = pcm16_to_wav_bytes(pcm_all, sample_rate=speaker.sample_rate)
             try:
                 fname, duration_ms = self.store.save_audio_wav(wav_bytes)
                 msg = self.store.add_message(
+                    room_id=room_id,
                     sender_id=speaker.client_id,
                     sender_name=speaker.sender_name,
                     kind="live_voice",
@@ -274,22 +432,23 @@ class WalkieHub:
                         "type": "chat_message",
                         "message": msg.to_dict(),
                         "auto_play": False,
-                    }
+                    },
+                    room_id=room_id,
                 )
                 if self.config.laptop_notify:
-                    send_desktop_notification(msg.sender_name, "Live voice message")
+                    room = self.store.get_room(room_id)
+                    prefix = f"[{room.name}] " if room and room.id != DEFAULT_ROOM_ID else ""
+                    send_desktop_notification(f"{prefix}{msg.sender_name}", "Live voice message")
             except ValueError:
                 pass
 
     def check_live_timeout(self) -> None:
-        speaker = self.active_speaker
-        if not speaker:
-            return
         now = time.time()
-        if (now - speaker.last_chunk_at) > LIVE_IDLE_TIMEOUT_SEC:
-            self.finish_live_speaker(reason="idle_timeout")
-        elif (now - speaker.started_at) > LIVE_MAX_DURATION_SEC:
-            self.finish_live_speaker(reason="max_duration")
+        for room_id, speaker in list(self.active_speakers.items()):
+            if (now - speaker.last_chunk_at) > LIVE_IDLE_TIMEOUT_SEC:
+                self.finish_live_speaker(room_id, reason="idle_timeout")
+            elif (now - speaker.started_at) > LIVE_MAX_DURATION_SEC:
+                self.finish_live_speaker(room_id, reason="max_duration")
 
     def _trigger_desktop_alerts(
         self,
@@ -297,10 +456,13 @@ class WalkieHub:
         preview_text: str,
         audio_filename: str = "",
         sender_id: str = "",
+        room_id: str = DEFAULT_ROOM_ID,
     ) -> None:
         if self.config.laptop_notify:
-            send_desktop_notification(f"{sender_name}", preview_text)
-        if audio_filename and self.should_use_laptop_speaker(sender_id):
+            room = self.store.get_room(room_id)
+            prefix = f"[{room.name}] " if room and room.id != DEFAULT_ROOM_ID else ""
+            send_desktop_notification(f"{prefix}{sender_name}", preview_text)
+        if audio_filename and self.should_use_laptop_speaker(sender_id, room_id):
             wav_path = self.store.get_audio_path(audio_filename)
             if wav_path:
                 asyncio.create_task(self.audio_bridge.play_wav(wav_path))
@@ -322,7 +484,8 @@ class OnboardingPageHandler(tornado.web.RequestHandler):
             f'<li><a href="{html.escape(u)}">{html.escape(u)}</a></li>'
             for u in urls["https"]
         )
-        room = html.escape(self.hub.config.room_name)
+        default_room = self.hub.store.get_room(DEFAULT_ROOM_ID)
+        room = html.escape(default_room.name if default_room else self.hub.config.room_name)
         body = f"""<!doctype html>
 <html lang="en">
 <head>
@@ -401,7 +564,7 @@ class CaMobileConfigHandler(tornado.web.RequestHandler):
 
     def get(self) -> None:
         data = build_apple_mobileconfig(
-            self.hub.ca_cert_path, display_name=f"{self.hub.config.room_name} CA"
+            self.hub.ca_cert_path, display_name="Home Walkie-Talkie CA"
         )
         self.set_header("Content-Type", "application/x-apple-aspen-config")
         self.set_header(
@@ -419,7 +582,7 @@ class HealthHandler(tornado.web.RequestHandler):
 
 
 # ---------------------------------------------------------------------------
-# HTTPS App, REST API & WebSocket Handlers (Port 8443)
+# HTTPS App, REST API & WebSocket Handlers (Port 8443 + Loopback 8989)
 # ---------------------------------------------------------------------------
 
 
@@ -427,11 +590,29 @@ class BaseApiHandler(tornado.web.RequestHandler):
     def initialize(self, hub: WalkieHub) -> None:
         self.hub = hub
 
-    def require_auth(self) -> bool:
-        if self.hub.verify_request_auth(self):
+    def resolve_room(self, room_id: str | None = None) -> RoomRecord | None:
+        rid = (room_id if room_id is not None else self.get_query_argument("room", DEFAULT_ROOM_ID)).strip()
+        if not rid:
+            rid = DEFAULT_ROOM_ID
+        room = self.hub.store.get_room(rid)
+        if not room:
+            self.set_status(404)
+            self.write({"error": f"Room '{rid}' not found", "room_not_found": True})
+            return None
+        return room
+
+    def require_room_auth(self, room: RoomRecord) -> bool:
+        if self.hub.verify_request_auth(self, room):
             return True
         self.set_status(401)
-        self.write({"error": "PIN required", "pin_required": True})
+        self.write(
+            {
+                "error": "PIN required",
+                "pin_required": True,
+                "room_id": room.id,
+                "room_name": room.name,
+            }
+        )
         return False
 
     def read_json_body(self) -> dict[str, Any] | None:
@@ -478,13 +659,15 @@ class ManifestHandler(tornado.web.RequestHandler):
         self.hub = hub
 
     def get(self) -> None:
+        default_room = self.hub.store.get_room(DEFAULT_ROOM_ID)
+        app_name = default_room.name if default_room else self.hub.config.room_name
         manifest = {
-            "name": self.hub.config.room_name,
+            "name": app_name,
             "short_name": "Walkie",
-            "description": "Personal Home Wi-Fi Walkie-Talkie and SMS Bridge",
+            "description": "Personal Home Wi-Fi Walkie-Talkie",
             "start_url": "/",
             "display": "standalone",
-            "background_color": "#0b1220",
+            "background_color": "#050811",
             "theme_color": "#0ea5e9",
             "icons": [
                 {"src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png"},
@@ -497,13 +680,24 @@ class ManifestHandler(tornado.web.RequestHandler):
 
 class StatusHandler(BaseApiHandler):
     def get(self) -> None:
+        req_room = self.get_query_argument("room", DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
+        room = self.hub.store.get_room(req_room)
+        room_not_found = False
+        if not room:
+            room_not_found = True
+            room = self.hub.store.ensure_default_room(name=self.hub.config.room_name)
+
+        auth_map = self.hub.get_handler_auth_map(self)
         urls = self.hub.get_lan_urls()
         self.write(
             {
-                "room_name": self.hub.config.room_name,
-                "pin_required": bool(self.hub.config.pin_code),
-                "authenticated": self.hub.verify_request_auth(self),
-                "online_count": len(self.hub.clients),
+                "room_id": room.id,
+                "room_name": room.name,
+                "room_not_found": room_not_found,
+                "pin_required": room.pin_required,
+                "authenticated": self.hub.verify_request_auth(self, room),
+                "online_count": len(self.hub.list_online_clients(room.id)),
+                "rooms": self.hub.list_public_rooms(auth_map),
                 "urls": urls,
                 "laptop_speaker_available": self.hub.audio_bridge.available,
                 "hostname": socket.gethostname(),
@@ -516,51 +710,118 @@ class AuthHandler(BaseApiHandler):
         data = self.read_json_body()
         if data is None:
             return
+        room_id = str(data.get("room_id") or self.get_query_argument("room", DEFAULT_ROOM_ID))
+        room = self.resolve_room(room_id)
+        if not room:
+            return
+
         pin = str(data.get("pin", ""))
-        if not self.hub.verify_pin_value(pin):
+        if not room.verify_pin(pin):
             self.set_status(403)
             self.write({"ok": False, "error": "Incorrect PIN"})
             return
-        if self.hub.config.pin_code:
-            token = self.hub.make_auth_cookie(self.hub.config.pin_code)
-            self.set_cookie(
-                "walkie_session",
-                token,
-                httponly=True,
-                samesite="Lax",
-                secure=True,
-            )
-        self.write({"ok": True})
+
+        self.hub.grant_room_cookie(self, room)
+        self.write({"ok": True, "room_id": room.id, "room_name": room.name})
+
+
+class RoomsHandler(BaseApiHandler):
+    def get(self) -> None:
+        auth_map = self.hub.get_handler_auth_map(self)
+        self.write({"rooms": self.hub.list_public_rooms(auth_map)})
+
+    def post(self) -> None:
+        data = self.read_json_body()
+        if data is None:
+            return
+        name = str(data.get("name", "")).strip()
+        pin = str(data.get("pin", "")).strip()
+        custom_id = str(data.get("room_id", "")).strip()
+        try:
+            room = self.hub.store.create_room(name=name, pin=pin, room_id=custom_id)
+        except ValueError as exc:
+            self.set_status(409 if "exists" in str(exc).lower() else 400)
+            self.write({"error": str(exc)})
+            return
+
+        # Auto-unlock newly created room in creator's session cookie
+        self.hub.grant_room_cookie(self, room)
+        self.hub.broadcast_rooms_updated()
+        auth_map = self.hub.get_handler_auth_map(self)
+        self.write(
+            {
+                "ok": True,
+                "room": room.to_public_dict(online_count=0, unlocked=True),
+                "rooms": self.hub.list_public_rooms(auth_map),
+            }
+        )
+
+
+class RoomDetailHandler(BaseApiHandler):
+    def delete(self, room_id: str) -> None:
+        room = self.resolve_room(room_id)
+        if not room:
+            return
+        if not self.require_room_auth(room):
+            return
+        if room.id == DEFAULT_ROOM_ID:
+            self.set_status(400)
+            self.write({"error": "Cannot delete the default home room"})
+            return
+
+        # Notify and close active WS clients in deleted room
+        self.hub.finish_live_speaker(room.id, reason="room_deleted")
+        for cid, session in list(self.hub.clients.items()):
+            if session.room_id == room.id:
+                try:
+                    session.handler.write_message(
+                        json.dumps({"type": "room_deleted", "room_id": room.id})
+                    )
+                    session.handler.close(code=4404, reason="Room deleted")
+                except Exception:
+                    pass
+                self.hub.clients.pop(cid, None)
+
+        self.hub.store.delete_room(room.id)
+        self.hub.broadcast_rooms_updated()
+        self.write({"ok": True, "deleted": room.id})
 
 
 class MessagesHandler(BaseApiHandler):
     def get(self) -> None:
-        if not self.require_auth():
+        room = self.resolve_room()
+        if not room or not self.require_room_auth(room):
             return
         limit_str = self.get_query_argument("limit", "80")
         try:
             limit = int(limit_str)
         except ValueError:
             limit = 80
-        msgs = [m.to_dict() for m in self.hub.store.list_messages(limit=limit)]
+        msgs = [
+            m.to_dict()
+            for m in self.hub.store.list_messages(limit=limit, room_id=room.id)
+        ]
+        speaker = self.hub.active_speakers.get(room.id)
         self.write(
             {
+                "room_id": room.id,
+                "room_name": room.name,
                 "messages": msgs,
-                "online": self.hub.list_online_clients(),
-                "active_speaker": (
-                    self.hub.active_speaker.to_public_dict()
-                    if self.hub.active_speaker
-                    else None
-                ),
+                "online": self.hub.list_online_clients(room.id),
+                "active_speaker": speaker.to_public_dict() if speaker else None,
             }
         )
 
     def delete(self) -> None:
-        if not self.require_auth():
+        room = self.resolve_room()
+        if not room or not self.require_room_auth(room):
             return
-        self.hub.store.clear_all()
-        self.hub.broadcast_json({"type": "history_cleared"})
-        self.write({"ok": True})
+        self.hub.store.clear_room(room.id)
+        self.hub.broadcast_json(
+            {"type": "history_cleared", "room_id": room.id},
+            room_id=room.id,
+        )
+        self.write({"ok": True, "room_id": room.id})
 
 
 class AudioFileHandler(tornado.web.StaticFileHandler):
@@ -569,9 +830,14 @@ class AudioFileHandler(tornado.web.StaticFileHandler):
         self.hub = hub
 
     def prepare(self) -> None:
-        if not self.hub.verify_request_auth(self):
+        filename = Path(self.request.path).name
+        owner_room_id = self.hub.store.get_audio_room(filename)
+        if not owner_room_id:
+            return
+        room = self.hub.store.get_room(owner_room_id)
+        if room and not self.hub.verify_request_auth(self, room):
             self.set_status(401)
-            self.finish({"error": "PIN required"})
+            self.finish({"error": "PIN required", "room_id": room.id})
 
     def validate_absolute_path(self, root: str, absolute_path: str) -> str | None:
         name = Path(absolute_path).name
@@ -585,10 +851,12 @@ class AudioFileHandler(tornado.web.StaticFileHandler):
 
 class SendTextHandler(BaseApiHandler):
     async def post(self) -> None:
-        if not self.require_auth():
-            return
         data = self.read_json_body()
         if data is None:
+            return
+        room_id = str(data.get("room_id") or self.get_query_argument("room", DEFAULT_ROOM_ID))
+        room = self.resolve_room(room_id)
+        if not room or not self.require_room_auth(room):
             return
 
         text = str(data.get("text", "")).strip()
@@ -602,7 +870,7 @@ class SendTextHandler(BaseApiHandler):
         send_sms_mode = data.get("send_sms", "auto")
         to_number = str(data.get("to_number") or "").strip()
 
-        other_online = self.hub.has_other_online_peers(sender_id)
+        other_online = self.hub.has_other_online_peers(sender_id, room_id=room.id)
         should_sms = False
         if send_sms_mode is True:
             should_sms = True
@@ -621,6 +889,7 @@ class SendTextHandler(BaseApiHandler):
             sms_detail = res.detail
 
         msg = self.hub.store.add_message(
+            room_id=room.id,
             sender_id=sender_id,
             sender_name=sender_name,
             kind="text",
@@ -633,30 +902,36 @@ class SendTextHandler(BaseApiHandler):
                 "type": "chat_message",
                 "message": msg.to_dict(),
                 "auto_play": True,
-            }
+            },
+            room_id=room.id,
         )
-        self.hub._trigger_desktop_alerts(sender_name, text)
+        self.hub._trigger_desktop_alerts(sender_name, text, room_id=room.id)
         self.write({"ok": True, "message": msg.to_dict()})
 
 
 class SendClipHandler(BaseApiHandler):
     def post(self) -> None:
-        if not self.require_auth():
-            return
-
         files = self.request.files.get("audio")
         if files:
             wav_bytes = files[0]["body"]
+            room_id = self.get_body_argument("room_id", DEFAULT_ROOM_ID)
             sender_id = self.get_body_argument("sender_id", "")[:64] or uuid.uuid4().hex
             sender_name = self.get_body_argument("sender_name", "Device")[:40]
             caption = self.get_body_argument("text", "").strip()[:200]
         else:
             wav_bytes = self.request.body
+            room_id = self.request.headers.get(
+                "X-Room-Id", self.get_query_argument("room", DEFAULT_ROOM_ID)
+            )
             sender_id = (
                 self.request.headers.get("X-Sender-Id", "")[:64] or uuid.uuid4().hex
             )
             sender_name = self.request.headers.get("X-Sender-Name", "Device")[:40]
             caption = self.request.headers.get("X-Caption", "").strip()[:200]
+
+        room = self.resolve_room(room_id)
+        if not room or not self.require_room_auth(room):
+            return
 
         if not wav_bytes or len(wav_bytes) < 44:
             self.set_status(400)
@@ -678,6 +953,7 @@ class SendClipHandler(BaseApiHandler):
 
         msg = self.hub.store.add_message(
             msg_id=msg_id,
+            room_id=room.id,
             sender_id=sender_id,
             sender_name=sender_name,
             kind="voice_clip",
@@ -690,44 +966,71 @@ class SendClipHandler(BaseApiHandler):
                 "type": "chat_message",
                 "message": msg.to_dict(),
                 "auto_play": True,
-            }
+            },
+            room_id=room.id,
         )
-        self.hub._trigger_desktop_alerts(sender_name, msg.text, filename, sender_id=sender_id)
+        self.hub._trigger_desktop_alerts(
+            sender_name, msg.text, filename, sender_id=sender_id, room_id=room.id
+        )
         self.write({"ok": True, "message": msg.to_dict()})
 
 
 class SettingsHandler(BaseApiHandler):
+    def _build_public_settings(self, room: RoomRecord) -> dict[str, Any]:
+        public = self.hub.config.to_public_dict()
+        public["room_id"] = room.id
+        public["room_name"] = room.name
+        public["pin_enabled"] = room.pin_required
+        return public
+
     def get(self) -> None:
-        if not self.require_auth():
+        room = self.resolve_room()
+        if not room or not self.require_room_auth(room):
             return
-        self.write({"settings": self.hub.config.to_public_dict()})
+        self.write({"settings": self._build_public_settings(room)})
 
     def post(self) -> None:
-        if not self.require_auth():
-            return
         data = self.read_json_body()
         if data is None:
             return
-        self.hub.config.update_from_client(data)
-        if self.hub.config.pin_code:
-            token = self.hub.make_auth_cookie(self.hub.config.pin_code)
-            self.set_cookie(
-                "walkie_session",
-                token,
-                httponly=True,
-                samesite="Lax",
-                secure=True,
-            )
-        else:
-            self.clear_cookie("walkie_session")
-        public = self.hub.config.to_public_dict()
-        self.hub.broadcast_json({"type": "settings_updated", "settings": public})
+        room_id = str(data.get("room_id") or self.get_query_argument("room", DEFAULT_ROOM_ID))
+        room = self.resolve_room(room_id)
+        if not room or not self.require_room_auth(room):
+            return
+
+        # Update per-room name & PIN in SQLite
+        new_name = data.get("room_name") if isinstance(data.get("room_name"), str) else None
+        new_pin = data.get("pin_code") if isinstance(data.get("pin_code"), str) else None
+        clear_pin = bool(data.get("clear_pin", False))
+        updated_room = self.hub.store.update_room(
+            room.id, name=new_name, pin=new_pin, clear_pin=clear_pin
+        )
+        assert updated_room is not None
+
+        # Keep legacy AppConfig fields clean (avoid overwriting room_id != 'home' into default config)
+        global_payload = dict(data)
+        global_payload.pop("pin_code", None)
+        global_payload.pop("clear_pin", None)
+        if updated_room.id != DEFAULT_ROOM_ID:
+            global_payload.pop("room_name", None)
+        self.hub.config.update_from_client(global_payload)
+
+        # Refresh requester's cookie for this room's updated pin_tag
+        self.hub.grant_room_cookie(self, updated_room)
+
+        public = self._build_public_settings(updated_room)
+        self.hub.broadcast_json(
+            {"type": "settings_updated", "settings": public},
+            room_id=updated_room.id,
+        )
+        self.hub.broadcast_rooms_updated()
         self.write({"ok": True, "settings": public})
 
 
 class SmsTestHandler(BaseApiHandler):
     async def post(self) -> None:
-        if not self.require_auth():
+        room = self.resolve_room()
+        if not room or not self.require_room_auth(room):
             return
         data = self.read_json_body()
         if data is None:
@@ -747,25 +1050,36 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
         self.client_id: str = ""
         self.sender_name: str = "Device"
         self.device: str = "browser"
+        self.room_id: str = DEFAULT_ROOM_ID
 
     def check_origin(self, origin: str) -> bool:
         return True
 
     def open(self) -> None:
+        req_room = self.get_query_argument("room", DEFAULT_ROOM_ID).strip() or DEFAULT_ROOM_ID
+        room = self.hub.store.get_room(req_room)
+        if not room:
+            self.write_message(json.dumps({"type": "error", "error": f"Room '{req_room}' not found"}))
+            self.close(code=4404, reason="Room not found")
+            return
+
         pin = self.get_query_argument("pin", "")
-        cookie_val = self.get_cookie("walkie_session", "")
-        authed = self.hub.verify_pin_value(pin) or (
-            bool(self.hub.config.pin_code)
-            and bool(cookie_val)
-            and hmac.compare_digest(
-                cookie_val, self.hub.make_auth_cookie(self.hub.config.pin_code)
+        cookie_val = self.get_cookie(AUTH_COOKIE_NAME, "")
+        auth_map = self.hub.decode_auth_cookie(cookie_val)
+        if not self.hub.is_room_authorized(room, auth_map=auth_map, query_pin=pin):
+            self.write_message(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": "PIN required",
+                        "room_id": room.id,
+                    }
+                )
             )
-        )
-        if not authed:
-            self.write_message(json.dumps({"type": "error", "error": "PIN required"}))
             self.close(code=4401, reason="Unauthorized")
             return
 
+        self.room_id = room.id
         self.client_id = (
             self.get_query_argument("client_id", "")[:64] or uuid.uuid4().hex
         )
@@ -783,27 +1097,28 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
             name=self.sender_name,
             device=self.device,
             handler=self,
+            room_id=self.room_id,
             remote_ip=effective_ip,
             is_local=is_local,
         )
-        # Send welcome snapshot first, then notify other connected peers
         self.hub.clients[self.client_id] = session
+
+        speaker = self.hub.active_speakers.get(self.room_id)
         self.write_message(
             json.dumps(
                 {
                     "type": "welcome",
                     "client_id": self.client_id,
-                    "online": self.hub.list_online_clients(),
-                    "active_speaker": (
-                        self.hub.active_speaker.to_public_dict()
-                        if self.hub.active_speaker
-                        else None
-                    ),
+                    "room_id": self.room_id,
+                    "room_name": room.name,
+                    "online": self.hub.list_online_clients(self.room_id),
+                    "active_speaker": speaker.to_public_dict() if speaker else None,
                 }
             )
         )
         self.hub.broadcast_json(
-            {"type": "presence", "online": self.hub.list_online_clients()},
+            {"type": "presence", "online": self.hub.list_online_clients(self.room_id)},
+            room_id=self.room_id,
             exclude_id=self.client_id,
         )
 
@@ -826,23 +1141,25 @@ class WalkieWebSocketHandler(tornado.websocket.WebSocketHandler):
                 self.sender_name = new_name
                 self.hub.clients[self.client_id].name = new_name
                 self.hub.broadcast_json(
-                    {"type": "presence", "online": self.hub.list_online_clients()}
+                    {"type": "presence", "online": self.hub.list_online_clients(self.room_id)},
+                    room_id=self.room_id,
                 )
         elif msg_type == "live_start":
             sample_rate = int(payload.get("sample_rate", 16000) or 16000)
             granted, err = self.hub.start_live_speaker(
-                self.client_id, self.sender_name, sample_rate=sample_rate
+                self.client_id,
+                self.sender_name,
+                room_id=self.room_id,
+                sample_rate=sample_rate,
             )
             if not granted:
                 self.write_message(
                     json.dumps({"type": "live_denied", "reason": err})
                 )
         elif msg_type == "live_end":
-            if (
-                self.hub.active_speaker
-                and self.hub.active_speaker.client_id == self.client_id
-            ):
-                self.hub.finish_live_speaker(reason="released")
+            speaker = self.hub.active_speakers.get(self.room_id)
+            if speaker and speaker.client_id == self.client_id:
+                self.hub.finish_live_speaker(self.room_id, reason="released")
         elif msg_type == "audio_state":
             if self.client_id in self.hub.clients:
                 self.hub.clients[self.client_id].audio_unlocked = bool(
@@ -877,6 +1194,8 @@ def create_applications(hub: WalkieHub) -> tuple[tornado.web.Application, tornad
             (r"/static/(.*)", NoCacheStaticFileHandler, {"path": str(hub.static_dir)}),
             (r"/api/status", StatusHandler, {"hub": hub}),
             (r"/api/auth", AuthHandler, {"hub": hub}),
+            (r"/api/rooms", RoomsHandler, {"hub": hub}),
+            (r"/api/rooms/([^/]+)", RoomDetailHandler, {"hub": hub}),
             (r"/api/messages", MessagesHandler, {"hub": hub}),
             (
                 r"/api/audio/(.*)",
